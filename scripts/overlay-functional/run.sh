@@ -13,6 +13,7 @@ LIST_NAMES=(
   i2p_sam_two_node
   cjdns_tun_two_node
   ephemeral_socks_isolated_broadcast
+  i2p_isolated_broadcast_reaches_an_i2p_peer
   tor_onion_comes_back_after_tor_restarts
   i2p_destination_comes_back_after_i2pd_restarts
   cjdns_listener_works_after_cjdroute_restarts
