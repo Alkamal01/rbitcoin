@@ -1119,6 +1119,11 @@ async fn i2p_isolated_broadcast_reaches_an_i2p_peer() {
     )
     .await;
 
+    let before = jsonrpc(a_rpc, "getpeerinfo", json!([])).await;
+    let standing_id = handshaken_peer_on_network(&before, "i2p", false)
+        .unwrap_or_else(|| panic!("A has no standing I2P peer: {before}"))["id"]
+        .clone();
+
     let hash = jsonrpc(b_rpc, "getblockhash", json!([1])).await["result"]
         .as_str()
         .unwrap()
@@ -1143,13 +1148,19 @@ async fn i2p_isolated_broadcast_reaches_an_i2p_peer() {
         },
     )
     .await;
-    let standing = jsonrpc(a_rpc, "getpeerinfo", json!([])).await;
-    for p in standing["result"].as_array().unwrap() {
-        let inv = p["bytessent_per_msg"]
-            .get("inv")
-            .and_then(|v| v.as_u64())
-            .unwrap_or(0);
-        assert_eq!(inv, 0, "standing session must not INV local tx: {standing}");
+    let after = jsonrpc(a_rpc, "getpeerinfo", json!([])).await;
+    let standing = after["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == standing_id)
+        .unwrap_or_else(|| panic!("standing peer {standing_id} left: {after}"));
+    for msg in ["inv", "tx"] {
+        let sent = standing["bytessent_per_msg"][msg].as_u64().unwrap_or(0);
+        assert_eq!(
+            sent, 0,
+            "standing session sent {msg} for the local tx: {after}"
+        );
     }
 
     a.stop().await;
