@@ -2647,42 +2647,50 @@ impl Query {
     ///
     /// Callers must pass a consistent `ChainView` (from
     /// [`Self::pin_sh_chain_view`] or [`Self::pin_chain_view`]).
+    ///
+    /// The cache lock is not held while a set is built from the store, so a
+    /// lookup of a cached block never waits on another block's build. Two
+    /// callers that miss the same block may both build it; the first to
+    /// finish is kept and the other gets that set.
     pub fn block_touch_in(&self, view: &ChainView) -> Result<Arc<BlockTouch>, QueryError> {
-        let mut cache = self
-            .block_touch_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner());
-        if let Some((_, _, touch)) = cache
-            .iter()
-            .find(|(h, hash, _)| *h == view.height.0 && *hash == view.hash)
-        {
-            return Ok(Arc::clone(touch));
+        let cached = |cache: &VecDeque<CachedTouch>| {
+            cache
+                .iter()
+                .find(|(h, hash, _)| *h == view.height.0 && *hash == view.hash)
+                .map(|(_, _, touch)| Arc::clone(touch))
+        };
+        let lock = || {
+            self.block_touch_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+        };
+        if let Some(touch) = cached(&lock()) {
+            return Ok(touch);
         }
-        let touch = Arc::new(self.build_block_touch(view.header_fk)?);
+        let built = Arc::new(self.build_block_touch(view.header_fk)?);
+        let mut cache = lock();
+        if let Some(touch) = cached(&cache) {
+            return Ok(touch);
+        }
         if cache.len() >= BLOCK_TOUCH_KEEP {
             cache.pop_front();
         }
-        cache.push_back((view.height.0, view.hash, Arc::clone(&touch)));
-        Ok(touch)
+        cache.push_back((view.height.0, view.hash, Arc::clone(&built)));
+        Ok(built)
     }
 
     fn build_block_touch(&self, header_fk: Fk) -> Result<BlockTouch, QueryError> {
         #[cfg(debug_assertions)]
         self.block_touch_builds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        crate::note_block_touch_build_hook(self);
         let fks = self
             .header_tx_fks(header_fk, None)?
             .ok_or(StoreError::Corrupt("confirmed header missing body list"))?;
         let mut spent: std::collections::HashMap<Fk, Vec<u32>> = Default::default();
-        for fk in &fks {
-            for (create_fk, vout) in self.tx_prevouts_for_fk(*fk)? {
-                if !create_fk.is_null() {
-                    spent.entry(create_fk).or_default().push(vout);
-                }
-            }
-        }
         let mut scripthashes = std::collections::HashSet::new();
-        // Every output the block's txs create, a span per run of fks.
+        // A span per run of fks: every output the block's txs create, and the
+        // parent edges of their inputs.
         let mut ids: Vec<u64> = fks.iter().filter_map(|f| f.get()).collect();
         ids.sort_unstable();
         let mut i = 0;
@@ -2696,6 +2704,28 @@ impl Query {
                     scripthashes.insert(sh);
                     Ok(())
                 })?;
+            // A span past the stamped input edges reads each create's own.
+            let edges = match self.store.input_edges_span(ids[i], ids[j]) {
+                Err(StoreError::NotFound) => vec![None; j - i + 1],
+                edges => edges?,
+            };
+            if edges.len() != j - i + 1 {
+                return Err(StoreError::Corrupt(
+                    "invariant: block touch input edge span length",
+                ));
+            }
+            for (&id, edges) in ids[i..=j].iter().zip(edges) {
+                // An unstamped create reads its own prevouts.
+                let prevouts = match edges {
+                    Some(edges) => edges.into_iter().map(|e| (e.parent, e.vout)).collect(),
+                    None => self.tx_prevouts_for_fk(Fk(id))?,
+                };
+                for (create_fk, vout) in prevouts {
+                    if !create_fk.is_null() {
+                        spent.entry(create_fk).or_default().push(vout);
+                    }
+                }
+            }
             i = j + 1;
         }
         // Each input: the output it spends, not that tx's other outputs.

@@ -150,6 +150,30 @@ fn note_seqsigwit_spill_read_hook(q: &Query) {
 #[cfg(not(all(debug_assertions, feature = "testutil")))]
 fn note_seqsigwit_spill_read_hook(_q: &Query) {}
 
+/// One-shot hook as [`Query::block_touch`] starts building a set from the
+/// store, on this thread. Tests look at the touch cache in that window.
+#[cfg(all(debug_assertions, feature = "testutil"))]
+#[doc(hidden)]
+pub fn set_block_touch_build_hook_for_test(hook: Option<fn(&Query)>) {
+    BLOCK_TOUCH_BUILD_HOOK.with(|slot| slot.set(hook));
+}
+
+#[cfg(all(debug_assertions, feature = "testutil"))]
+thread_local! {
+    static BLOCK_TOUCH_BUILD_HOOK: std::cell::Cell<Option<fn(&Query)>> =
+        const { std::cell::Cell::new(None) };
+}
+
+#[cfg(all(debug_assertions, feature = "testutil"))]
+fn note_block_touch_build_hook(q: &Query) {
+    if let Some(hook) = BLOCK_TOUCH_BUILD_HOOK.with(std::cell::Cell::take) {
+        hook(q);
+    }
+}
+
+#[cfg(not(all(debug_assertions, feature = "testutil")))]
+fn note_block_touch_build_hook(_q: &Query) {}
+
 pub use rbitcoin_consensus::{
     block_wire_len_from_pres, decode_block_precomputes, pres_for_tip, IdMap, OutPointHasher,
     OutPointSet, TxConnectPrecompute, TxPrecompute, TxScriptPrecompute, TxidHasher, TxidMap,
@@ -744,7 +768,7 @@ pub struct Query {
     #[cfg(debug_assertions)]
     pub reconstruct_archived: AtomicU64,
     /// [`Self::block_touch`] sets of the last few blocks, keyed by height and
-    /// hash, shared by every subscriber. Each is built under this lock, once.
+    /// hash, shared by every subscriber. Not held while a set is built.
     pub block_touch_cache: Mutex<VecDeque<scripthash::CachedTouch>>,
     /// Durable scripthash posting-list loads. Debug builds only.
     #[cfg(debug_assertions)]

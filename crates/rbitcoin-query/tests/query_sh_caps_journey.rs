@@ -626,8 +626,23 @@ fn newest_page_gap_obeys_create_cap() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+#[cfg(debug_assertions)]
+static TOUCH_LOCK_FREE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Run as a touch set starts building: the cache lock is free, and the
+/// cached height 0 answers from it.
+#[cfg(debug_assertions)]
+fn touch_cache_free_during_build(q: &Query) {
+    let free = q.block_touch_cache.try_lock().is_ok();
+    TOUCH_LOCK_FREE.store(free, std::sync::atomic::Ordering::SeqCst);
+    if free {
+        q.block_touch(Height(0)).expect("height 0 is cached");
+    }
+}
+
 /// A block touches the script of each output it spends, not the scripts of
-/// that transaction's other outputs.
+/// that transaction's other outputs. A set is built without the cache lock
+/// held, and reads its txs' parent edges a span at a time.
 #[test]
 fn block_touch_skips_unspent_siblings() {
     let (dir, q) = temp_query("touch-siblings");
@@ -656,7 +671,30 @@ fn block_touch_skips_unspent_siblings() {
     }];
     q.commit_class_a_only(&h1, &[cb1, spend]).unwrap();
     q.confirm_block(Height(1), &h1.hash).unwrap();
+    #[cfg(debug_assertions)]
+    let _ = q.block_touch(Height(0)).unwrap();
+    #[cfg(debug_assertions)]
+    {
+        let _ = q.sample_reset_block_touch_builds();
+        let _ = q.store().sample_reset_input_edge_spans();
+        TOUCH_LOCK_FREE.store(false, std::sync::atomic::Ordering::SeqCst);
+        rbitcoin_query::set_block_touch_build_hook_for_test(Some(touch_cache_free_during_build));
+    }
     let touch = q.block_touch(Height(1)).unwrap();
+    #[cfg(debug_assertions)]
+    {
+        rbitcoin_query::set_block_touch_build_hook_for_test(None);
+        assert!(
+            TOUCH_LOCK_FREE.load(std::sync::atomic::Ordering::SeqCst),
+            "a cached block answers while another block's set is built"
+        );
+        assert_eq!(q.sample_reset_block_touch_builds(), 1, "height 0 stayed cached");
+        assert_eq!(
+            q.store().sample_reset_input_edge_spans(),
+            1,
+            "the block's two txs read their parent edges in one span"
+        );
+    }
     assert!(touch.touches(&script_hash(&[0x56])), "the spent output");
     assert!(touch.touches(&script_hash(&[0x54])), "a created output");
     assert!(
