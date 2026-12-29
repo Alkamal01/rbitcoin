@@ -3584,13 +3584,28 @@ async fn setnetworkactive_drops_and_holds_off_peers() {
             )
             .await;
 
-            let none = jsonrpc(rpc_addr, "setnetworkactive", json!([])).await;
-            assert_eq!(none["error"]["code"], -1, "{none}");
-            let text = jsonrpc(rpc_addr, "setnetworkactive", json!(["no"])).await;
-            assert_eq!(text["error"]["code"], -3, "{text}");
+            // Core `IsValidNumArgs`: a missing or extra argument answers the
+            // help text and leaves the network as it is.
+            for bad in [json!([]), json!([false, true])] {
+                let r = jsonrpc(rpc_addr, "setnetworkactive", bad.clone()).await;
+                assert_eq!(r["error"]["code"], -1, "setnetworkactive {bad}: {r}");
+            }
+            for (bad, got) in [(json!(["no"]), "string"), (json!([null]), "null")] {
+                let r = jsonrpc(rpc_addr, "setnetworkactive", bad.clone()).await;
+                assert_eq!(r["error"]["code"], -3, "setnetworkactive {bad}: {r}");
+                assert_eq!(
+                    r["error"]["message"],
+                    format!(
+                        "Wrong type passed:\n{{\n    \"Position 1 (state)\": \"JSON value of type {got} is not of expected type bool\"\n}}"
+                    ),
+                    "setnetworkactive {bad}: {r}"
+                );
+            }
+            let (n, net) = connections().await;
             assert_eq!(
-                text["error"]["message"], "JSON value of type string is not of expected type bool",
-                "{text}"
+                (n, net["result"]["networkactive"].clone()),
+                (Some(1), json!(true)),
+                "a refused call changed the network: {net}"
             );
             let off = jsonrpc(rpc_addr, "setnetworkactive", json!([false])).await;
             assert_eq!(off["result"], false, "{off}");

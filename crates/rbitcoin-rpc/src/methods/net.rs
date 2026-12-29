@@ -178,25 +178,25 @@ pub fn addnode(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     Ok(Value::Null)
 }
 
-/// Core `setnetworkactive`: answers the state after the call.
+/// Core `setnetworkactive`: answers the state after the call. As Core's
+/// `HandleRequest`, the argument count and type are checked before the
+/// network is touched.
 pub fn setnetworkactive(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["state"])?;
-    let state = match params.get(0, "state") {
-        None | Some(Value::Null) => {
-            return Err(rpc_error(ERR_MISC, method_help("setnetworkactive")))
-        }
-        Some(Value::Bool(b)) => *b,
-        Some(v) => {
-            return Err(rpc_error(
-                ERR_TYPE_ERROR,
-                format!(
-                    "JSON value of type {} is not of expected type bool",
-                    json_type_name(v)
-                ),
-            ))
-        }
+    let state = params.get(0, "state");
+    if state.is_none() || params.pos_len() > 1 {
+        return Err(rpc_error(ERR_MISC, method_help("setnetworkactive")));
+    }
+    let Some(Value::Bool(state)) = state else {
+        core_arg_types(params, &[("state", Some("bool"))])?;
+        // Left is null: `core_arg_types` passes it as an omitted optional,
+        // but `state` is required, so Core refuses it as a wrong type too.
+        return Err(rpc_error(
+            ERR_TYPE_ERROR,
+            "Wrong type passed:\n{\n    \"Position 1 (state)\": \"JSON value of type null is not of expected type bool\"\n}",
+        ));
     };
-    ctx.peers.set_network_active(state);
+    ctx.peers.set_network_active(*state);
     Ok(json!(ctx.peers.network_active()))
 }
 
