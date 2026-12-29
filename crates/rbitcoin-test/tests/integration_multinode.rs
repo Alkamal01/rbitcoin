@@ -3540,8 +3540,8 @@ fn arcs(blocks: &[bitcoin::Block]) -> Vec<std::sync::Arc<bitcoin::Block>> {
 }
 
 /// Core `setnetworkactive` (`rpc_net.py`): `false` drops every peer and holds
-/// off the `--connect` redial, and `getnetworkinfo.networkactive` follows it;
-/// `true` lets the redial back in.
+/// off new ones, the `--connect` redial and an inbound socket alike, and
+/// `getnetworkinfo.networkactive` follows it; `true` lets the redial back in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn setnetworkactive_drops_and_holds_off_peers() {
     let wall = llvm_cov_wall(90, 150);
@@ -3566,7 +3566,8 @@ async fn setnetworkactive_drops_and_holds_off_peers() {
         let seed_peers = seed.peers.clone();
         let pin = tokio::spawn(async move {
             let rpc_addr = published_listener(&node_path, "rpc").await;
-            wait_listeners(&[rpc_addr]).await;
+            let p2p_addr = published_listener(&node_path, "p2p").await;
+            wait_listeners(&[rpc_addr, p2p_addr]).await;
             let connections = || async {
                 let net = jsonrpc(rpc_addr, "getnetworkinfo", json!([])).await;
                 (net["result"]["connections"].as_u64(), net)
@@ -3606,6 +3607,20 @@ async fn setnetworkactive_drops_and_holds_off_peers() {
                 },
             )
             .await;
+
+            // The listener closes an accepted socket at once, before any
+            // handshake byte: a held socket would wait out the handshake.
+            let mut probe = tokio::net::TcpStream::connect(p2p_addr).await.unwrap();
+            let mut buf = [0u8; 1];
+            let read = tokio::time::timeout(
+                Duration::from_secs(2),
+                tokio::io::AsyncReadExt::read(&mut probe, &mut buf),
+            )
+            .await;
+            assert!(
+                matches!(read, Ok(Ok(0)) | Ok(Err(_))),
+                "an inbound socket was kept while off: {read:?}"
+            );
 
             // The --connect redial ticks every 100ms. Off, it opens no
             // socket at all, so the seeder sees not even a connecting row.

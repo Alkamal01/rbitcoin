@@ -598,6 +598,13 @@ impl InboundService {
         if self.shutdown.load(Ordering::SeqCst) {
             return None;
         }
+        if !self.peers.network_active() {
+            rbitcoin_log::debug!(
+                P2p,
+                "connection from {peer} dropped: not accepting new connections"
+            );
+            return None;
+        }
         #[cfg(debug_assertions)]
         self.peers
             .inbound_policy_entries
