@@ -326,7 +326,7 @@ impl Dials {
         let started = Instant::now();
         self.settles_at = self.tasks.is_empty().then_some(started);
         self.wave.clear();
-        if count == 0 || book.is_empty() {
+        if count == 0 || book.is_empty() || network_off(self.env.perms.as_deref()) {
             return Vec::new();
         }
         already.extend(self.withheld(book));
@@ -812,6 +812,20 @@ pub fn dial_result_banned(perms: Option<&rbitcoin_net::peers::PeerHub>, net: Net
 pub fn drop_banned_slots(st: &mut super::state::IbdWorkState) {
     let Some(p) = st.perms.clone() else { return };
     drop_slots_where(st, |net| p.net_banned(net));
+}
+
+/// Whether `setnetworkactive false` holds. No hub wired: never.
+pub fn network_off(perms: Option<&rbitcoin_net::peers::PeerHub>) -> bool {
+    perms.is_some_and(|p| !p.network_active())
+}
+
+/// Drop every slot while the network is off. `set_network_active` stops
+/// PeerHub sessions; IBD slots live outside the hub, so the sync loop
+/// sweeps them with this beside [`drop_banned_slots`].
+pub fn drop_slots_while_network_off(st: &mut super::state::IbdWorkState) {
+    if network_off(st.perms.as_deref()) {
+        drop_slots_where(st, |_| true);
+    }
 }
 
 fn drop_slots_where(st: &mut super::state::IbdWorkState, drop: impl Fn(NetAddr) -> bool) {

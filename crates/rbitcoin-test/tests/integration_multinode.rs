@@ -3665,3 +3665,91 @@ async fn setnetworkactive_drops_and_holds_off_peers() {
         .await
         .expect("setnetworkactive journey timed out");
 }
+
+/// `setnetworkactive false` during catch-up: a catch-up peer lives outside
+/// the hub's session table, and it is stopped too. The peer here completes
+/// the handshake, claims a taller chain, and answers nothing after it, so
+/// catch-up keeps the slot until the network goes off.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn setnetworkactive_stops_catch_up_peers() {
+    let wall = llvm_cov_wall(60, 120);
+    let fut = async {
+        use rbitcoin_net::peers::{PeerEndpoint, PeerHub};
+        use rbitcoin_node::run_p2p;
+        use serde_json::json;
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let peer_addr = listener.local_addr().unwrap();
+        let node_dir = TempDir::new().unwrap();
+        let node_path = node_dir.path().to_path_buf();
+        let mut cfg = rbitcoin_test::node::regtest_node_cfg(node_dir.path());
+        cfg.listen.connect = vec![NetAddr::Ip(peer_addr)];
+        cfg.rpc.listen = Some(any_port());
+        rbitcoin_test::jsonrpc::write_rpc_token(node_dir.path());
+        cfg.max_run_secs = Some(wall.as_secs().saturating_add(30));
+
+        let pin = tokio::spawn(async move {
+            let (stream, from) = listener.accept().await.expect("catch-up dials the peer");
+            let endpoint = PeerEndpoint {
+                addr: from,
+                net: NetAddr::Ip(from),
+                addrbind: NetAddr::Ip(peer_addr),
+            };
+            let hub = PeerHub::new();
+            let (_ver, _reader, _writer, socket, _row) =
+                rbitcoin_net::peer::inbound_connect_and_handshake(
+                    stream,
+                    bitcoin::p2p::Magic::REGTEST,
+                    endpoint,
+                    100,
+                    "/rbitcoin:quiet/",
+                    &hub,
+                )
+                .await
+                .expect("handshake with the catch-up dial");
+
+            let rpc_addr = published_listener(&node_path, "rpc").await;
+            wait_listeners(&[rpc_addr]).await;
+            let off = jsonrpc(rpc_addr, "setnetworkactive", json!([false])).await;
+            assert_eq!(off["result"], false, "{off}");
+
+            // Drain what the node sends until it closes the socket.
+            let closed = tokio::task::spawn_blocking(move || {
+                use std::io::Read;
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_millis(200)))
+                    .unwrap();
+                let until = std::time::Instant::now() + Duration::from_secs(5);
+                let mut buf = [0u8; 4096];
+                let mut socket = socket;
+                while std::time::Instant::now() < until {
+                    match socket.read(&mut buf) {
+                        Ok(0) => return true,
+                        Ok(_) => {}
+                        Err(e)
+                            if matches!(
+                                e.kind(),
+                                std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                            ) => {}
+                        Err(_) => return true,
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap();
+            assert!(closed, "the catch-up peer stayed connected while off");
+            let _ = jsonrpc(rpc_addr, "stop", json!([])).await;
+        });
+
+        let node = async { run_p2p(cfg).await.map_err(|e| format!("run_p2p: {e:?}")) };
+        let pin = async { pin.await.map_err(|e| format!("rpc pin join: {e}")) };
+        if let Err(e) = tokio::try_join!(node, pin) {
+            panic!("{e}");
+        }
+    };
+    tokio::time::timeout(wall, fut)
+        .await
+        .expect("catch-up setnetworkactive journey timed out");
+}

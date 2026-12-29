@@ -72,7 +72,8 @@ use cadence::IbdLoopCadence;
 use dial::{
     admit_cooldown_fallback, alive_dial_addrs, apply_dial_result, dial_blocked_addrs,
     dial_result_banned, disconnect_relative_slow_block_peers, disconnect_stalled_block_peers,
-    drop_banned_slots, drop_dead_slots, expire_addr_cooldown, redial_want, release_peer_block_work,
+    drop_banned_slots, drop_dead_slots, drop_slots_while_network_off, expire_addr_cooldown,
+    network_off, redial_want, release_peer_block_work,
 };
 pub use events::drain_ready_peer_and_body_events;
 #[cfg(debug_assertions)]
@@ -861,6 +862,7 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
     /// A ban that landed while a dial was handshaking is not rechecked by the
     /// dial itself. Drop that slot here, so a wave whose only success is
     /// banned dials the next wave instead of starting IBD with no peers.
+    /// A slot that finished while the network went off is dropped too.
     fn drop_banned(&mut self) {
         let perms = self.perms;
         self.slots.retain(|s| {
@@ -868,7 +870,11 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
             if banned {
                 warn!("ibd: drop banned initial peer[{}] {}", s.id, s.net);
             }
-            !banned
+            let off = network_off(perms);
+            if off {
+                info!("ibd: network off, drop initial peer[{}] {}", s.id, s.net);
+            }
+            !banned && !off
         });
     }
 
@@ -921,6 +927,10 @@ fn take_dialed(
         }
         if dial_result_banned(st.perms.as_deref(), s.net) {
             warn!("ibd: drop banned dial peer[{}] {}", s.id, s.addr);
+            continue;
+        }
+        if network_off(st.perms.as_deref()) {
+            info!("ibd: network off, drop dial peer[{}] {}", s.id, s.addr);
             continue;
         }
         exit::note_peer_connected(st, s.peer_height, tip_h.unwrap_or(0));
@@ -1478,6 +1488,7 @@ pub async fn ibd_outcome_cancellable(
             }
             drop_dead_slots(st);
             drop_banned_slots(st);
+            drop_slots_while_network_off(st);
             let added = take_dialed(st, &mut dials, &mut peer_sess, hub.tip_height());
             let settled = dials.settle();
             if added > 0 || settled {
@@ -1643,6 +1654,7 @@ pub async fn ibd_outcome_cancellable(
             // A manual ban lands on IBD sessions too: hub sessions are
             // disconnected by `ban_add`, IBD slots by this sweep.
             drop_banned_slots(st);
+            drop_slots_while_network_off(st);
 
             // Exit when the connected best chain has no remainder. Empty-EOF
             // (`headers_done`) means we do not chase advertised height (less-work
