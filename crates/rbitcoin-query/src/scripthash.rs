@@ -2683,7 +2683,6 @@ impl Query {
         #[cfg(debug_assertions)]
         self.block_touch_builds
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        crate::note_block_touch_build_hook(self);
         let fks = self
             .header_tx_fks(header_fk, None)?
             .ok_or(StoreError::Corrupt("confirmed header missing body list"))?;
