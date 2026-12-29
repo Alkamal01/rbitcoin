@@ -810,22 +810,26 @@ pub fn dial_result_banned(perms: Option<&rbitcoin_net::peers::PeerHub>, net: Net
 /// disconnects PeerHub sessions itself, but IBD slots live outside
 /// the hub, so the sync loop sweeps them with this on its cadence.
 pub fn drop_banned_slots(st: &mut super::state::IbdWorkState) {
-    let Some(p) = st.perms.as_ref() else { return };
-    let banned: Vec<usize> = st
+    let Some(p) = st.perms.clone() else { return };
+    drop_slots_where(st, |net| p.net_banned(net));
+}
+
+fn drop_slots_where(st: &mut super::state::IbdWorkState, drop: impl Fn(NetAddr) -> bool) {
+    let gone: Vec<usize> = st
         .slots
         .iter()
-        .filter(|s| s.alive && p.net_banned(s.net))
+        .filter(|s| s.alive && drop(s.net))
         .map(|s| s.id)
         .collect();
-    if banned.is_empty() {
+    if gone.is_empty() {
         return;
     }
-    for peer in &banned {
+    for peer in &gone {
         let freed = release_peer_block_work(&mut st.slots, &mut st.inflight, &mut st.body, *peer);
         st.reopen_for_densify(&freed);
         forget_peer(st, *peer);
     }
-    st.slots.retain(|s| !banned.contains(&s.id));
+    st.slots.retain(|s| !gone.contains(&s.id));
 }
 
 /// Remove the slots of peers that are gone. Whatever marked a slot dead
