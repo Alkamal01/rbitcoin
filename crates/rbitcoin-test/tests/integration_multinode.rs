@@ -3538,3 +3538,87 @@ async fn mocktime_generate_keeps_ponging_peer() {
 fn arcs(blocks: &[bitcoin::Block]) -> Vec<std::sync::Arc<bitcoin::Block>> {
     blocks.iter().cloned().map(std::sync::Arc::new).collect()
 }
+
+/// Core `setnetworkactive` (`rpc_net.py`): the answer and
+/// `getnetworkinfo.networkactive` follow the state it sets.
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn setnetworkactive_drops_and_holds_off_peers() {
+    let wall = llvm_cov_wall(90, 150);
+    let fut = async {
+        use rbitcoin_node::run_p2p;
+        use serde_json::json;
+
+        let seed_dir = TempDir::new().unwrap();
+        let node_dir = TempDir::new().unwrap();
+        let seed = start_node(&seed_dir).await;
+        let seed_addr = seed.local_addr;
+        let node_path = node_dir.path().to_path_buf();
+
+        let mut cfg = rbitcoin_test::node::regtest_node_cfg(node_dir.path());
+        cfg.listen.connect = vec![NetAddr::Ip(seed_addr)];
+        cfg.rpc.listen = Some(any_port());
+        rbitcoin_test::jsonrpc::write_rpc_token(node_dir.path());
+        cfg.max_run_secs = Some(wall.as_secs().saturating_add(30));
+        cfg.connect_redial = rbitcoin_net::REDIAL_INTERVAL_TEST;
+        cfg.max_tip_age_secs = Some(u64::MAX);
+
+        let pin = tokio::spawn(async move {
+            let rpc_addr = published_listener(&node_path, "rpc").await;
+            wait_listeners(&[rpc_addr]).await;
+            let connections = || async {
+                let net = jsonrpc(rpc_addr, "getnetworkinfo", json!([])).await;
+                (net["result"]["connections"].as_u64(), net)
+            };
+            rbitcoin_test::poll_until(
+                Duration::from_secs(20),
+                Duration::from_millis(50),
+                || async {
+                    match connections().await {
+                        (Some(1), net) if net["result"]["networkactive"] == true => Ok(()),
+                        (_, net) => Err(format!("never connected to the seeder: {net}")),
+                    }
+                },
+            )
+            .await;
+
+            let none = jsonrpc(rpc_addr, "setnetworkactive", json!([])).await;
+            assert_eq!(none["error"]["code"], -1, "{none}");
+            let text = jsonrpc(rpc_addr, "setnetworkactive", json!(["no"])).await;
+            assert_eq!(text["error"]["code"], -3, "{text}");
+            assert_eq!(
+                text["error"]["message"], "JSON value of type string is not of expected type bool",
+                "{text}"
+            );
+            let off = jsonrpc(rpc_addr, "setnetworkactive", json!([false])).await;
+            assert_eq!(off["result"], false, "{off}");
+            let (_, net) = connections().await;
+            assert_eq!(net["result"]["networkactive"], false, "{net}");
+            let on = jsonrpc(rpc_addr, "setnetworkactive", json!([true])).await;
+            assert_eq!(on["result"], true, "{on}");
+            rbitcoin_test::poll_until(
+                Duration::from_secs(5),
+                Duration::from_millis(50),
+                || async {
+                    match connections().await {
+                        (Some(n), net) if n >= 1 && net["result"]["networkactive"] == true => {
+                            Ok(())
+                        }
+                        (_, net) => Err(format!("the --connect redial never came back: {net}")),
+                    }
+                },
+            )
+            .await;
+            let _ = jsonrpc(rpc_addr, "stop", json!([])).await;
+        });
+
+        let node = async { run_p2p(cfg).await.map_err(|e| format!("run_p2p: {e:?}")) };
+        let pin = async { pin.await.map_err(|e| format!("rpc pin join: {e}")) };
+        if let Err(e) = tokio::try_join!(node, pin) {
+            panic!("{e}");
+        }
+        seed.shutdown().await;
+    };
+    tokio::time::timeout(wall, fut)
+        .await
+        .expect("setnetworkactive journey timed out");
+}

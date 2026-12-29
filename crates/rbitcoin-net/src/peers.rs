@@ -2630,6 +2630,8 @@ pub struct PeerHub {
     pub net_perms: Mutex<crate::net_permissions::NetPermTable>,
     /// Listeners accept only after startup publishes endpoints and permissions.
     inbound_open: tokio::sync::watch::Sender<bool>,
+    /// Core `fNetworkActive`, cleared by `setnetworkactive false`.
+    network_active: tokio::sync::watch::Sender<bool>,
     #[cfg(debug_assertions)]
     pub(crate) inbound_policy_entries: AtomicUsize,
     /// Misbehavior keys → unix second the refusal ends. In memory only.
@@ -2979,6 +2981,7 @@ impl PeerHub {
             mempool: Mutex::new(None),
             net_perms: Mutex::new(crate::net_permissions::NetPermTable::default()),
             inbound_open: tokio::sync::watch::channel(true).0,
+            network_active: tokio::sync::watch::channel(true).0,
             #[cfg(debug_assertions)]
             inbound_policy_entries: AtomicUsize::new(0),
             discouraged_addrs: Mutex::new(HashMap::new()),
@@ -3103,6 +3106,17 @@ impl PeerHub {
     pub(crate) async fn wait_inbound_open(&self) {
         let mut open = self.inbound_open.subscribe();
         let _ = open.wait_for(|o| *o).await;
+    }
+
+    /// False after `setnetworkactive false`, until it is set true again.
+    pub fn network_active(&self) -> bool {
+        *self.network_active.borrow()
+    }
+
+    /// Core `CConnman::SetNetworkActive`.
+    pub fn set_network_active(&self, active: bool) {
+        rbitcoin_log::info!("SetNetworkActive: {active}");
+        self.network_active.send_replace(active);
     }
 
     /// Admission attempts that entered the synchronous inbound policy check.

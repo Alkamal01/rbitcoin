@@ -178,6 +178,28 @@ pub fn addnode(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     Ok(Value::Null)
 }
 
+/// Core `setnetworkactive`: answers the state after the call.
+pub fn setnetworkactive(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
+    params.reject_unknown(&["state"])?;
+    let state = match params.get(0, "state") {
+        None | Some(Value::Null) => {
+            return Err(rpc_error(ERR_MISC, method_help("setnetworkactive")))
+        }
+        Some(Value::Bool(b)) => *b,
+        Some(v) => {
+            return Err(rpc_error(
+                ERR_TYPE_ERROR,
+                format!(
+                    "JSON value of type {} is not of expected type bool",
+                    json_type_name(v)
+                ),
+            ))
+        }
+    };
+    ctx.peers.set_network_active(state);
+    Ok(json!(ctx.peers.network_active()))
+}
+
 pub fn disconnectnode(ctx: &RpcContext, params: &RpcParams) -> Result<Value, Value> {
     params.reject_unknown(&["address", "nodeid"])?;
     let hub = &ctx.peers;
@@ -681,7 +703,7 @@ pub fn getnetworkinfo(ctx: &RpcContext) -> Value {
         "localservicesnames": services_names(svc_bits),
         "localrelay": !ctx.blocksonly,
         "timeoffset": timeoffset,
-        "networkactive": true,
+        "networkactive": ctx.peers.network_active(),
         "connections": cin + cout,
         "connections_in": cin,
         "connections_out": cout,
