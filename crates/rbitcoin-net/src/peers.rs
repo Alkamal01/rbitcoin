@@ -3134,6 +3134,12 @@ impl PeerHub {
         }
     }
 
+    /// Wait until the network is active, or the hub is gone.
+    pub async fn wait_network_active(&self) {
+        let mut on = self.network_active.subscribe();
+        let _ = on.wait_for(|on| *on).await;
+    }
+
     /// Admission attempts that entered the synchronous inbound policy check.
     #[cfg(debug_assertions)]
     #[doc(hidden)]
