@@ -3539,8 +3539,9 @@ fn arcs(blocks: &[bitcoin::Block]) -> Vec<std::sync::Arc<bitcoin::Block>> {
     blocks.iter().cloned().map(std::sync::Arc::new).collect()
 }
 
-/// Core `setnetworkactive` (`rpc_net.py`): the answer and
-/// `getnetworkinfo.networkactive` follow the state it sets.
+/// Core `setnetworkactive` (`rpc_net.py`): `false` drops every peer and holds
+/// off the `--connect` redial, and `getnetworkinfo.networkactive` follows it;
+/// `true` lets the redial back in.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn setnetworkactive_drops_and_holds_off_peers() {
     let wall = llvm_cov_wall(90, 150);
@@ -3562,6 +3563,7 @@ async fn setnetworkactive_drops_and_holds_off_peers() {
         cfg.connect_redial = rbitcoin_net::REDIAL_INTERVAL_TEST;
         cfg.max_tip_age_secs = Some(u64::MAX);
 
+        let seed_peers = seed.peers.clone();
         let pin = tokio::spawn(async move {
             let rpc_addr = published_listener(&node_path, "rpc").await;
             wait_listeners(&[rpc_addr]).await;
@@ -3593,6 +3595,32 @@ async fn setnetworkactive_drops_and_holds_off_peers() {
             assert_eq!(off["result"], false, "{off}");
             let (_, net) = connections().await;
             assert_eq!(net["result"]["networkactive"], false, "{net}");
+            rbitcoin_test::poll_until(
+                Duration::from_secs(5),
+                Duration::from_millis(50),
+                || async {
+                    match connections().await {
+                        (Some(0), _) if seed_peers.snapshot().is_empty() => Ok(()),
+                        (_, net) => Err(format!("peers stayed connected: {net}")),
+                    }
+                },
+            )
+            .await;
+
+            // The --connect redial ticks every 100ms. Off, it opens no
+            // socket at all, so the seeder sees not even a connecting row.
+            let quiet = std::time::Instant::now() + Duration::from_millis(1_000);
+            while std::time::Instant::now() < quiet {
+                let (n, net) = connections().await;
+                assert_eq!(n, Some(0), "a session opened while off: {net}");
+                assert!(
+                    seed_peers.snapshot().is_empty(),
+                    "the node dialed the seeder while off: {:?}",
+                    seed_peers.snapshot()
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+
             let on = jsonrpc(rpc_addr, "setnetworkactive", json!([true])).await;
             assert_eq!(on["result"], true, "{on}");
             rbitcoin_test::poll_until(

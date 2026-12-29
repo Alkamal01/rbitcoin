@@ -3113,10 +3113,25 @@ impl PeerHub {
         *self.network_active.borrow()
     }
 
-    /// Core `CConnman::SetNetworkActive`.
+    /// Core `CConnman::SetNetworkActive`. Off stops every session, and no
+    /// session is dialed, accepted or published until it is on again: the
+    /// flag is set before the sweep, and [`Self::register_handshaken_net`]
+    /// reads it under the live-table lock the sweep takes, so a session
+    /// either is refused there or is in the table the sweep stops.
     pub fn set_network_active(&self, active: bool) {
         rbitcoin_log::info!("SetNetworkActive: {active}");
-        self.network_active.send_replace(active);
+        let changed = self
+            .network_active
+            .send_if_modified(|on| std::mem::replace(on, active) != active);
+        if changed && !active {
+            for p in self.live_peers() {
+                // Set true again meanwhile: leave the rest connected.
+                if self.network_active() {
+                    break;
+                }
+                self.disconnect_id(p.id);
+            }
+        }
     }
 
     /// Admission attempts that entered the synchronous inbound policy check.
@@ -4725,8 +4740,9 @@ impl PeerHub {
     /// `ban_add` scans the live table under the same lock, so a ban added at
     /// any moment either refuses this publication or sees the published
     /// row and disconnects it. Refused as `Disconnected` when `from` was
-    /// stopped: [`Self::disconnect_id`] stops a row under the live-table
-    /// lock, so it too either refuses this or finds the published row.
+    /// stopped or the network is off: [`Self::disconnect_id`] stops a row
+    /// under the live-table lock, so it too either refuses this or finds
+    /// the published row.
     /// The caller drops the connecting row.
     pub fn register_handshaken_net(
         self: &Arc<Self>,
@@ -4780,7 +4796,7 @@ impl PeerHub {
         peer.mark_handshake_complete();
         {
             let mut live = self.live.write().unwrap_or_else(|e| e.into_inner());
-            if from.disconnect_requested() {
+            if from.disconnect_requested() || !self.network_active() {
                 return Err(NetError::Disconnected);
             }
             // Not `unregister` first: `from` never relayed a tx, and an orphan
@@ -5522,6 +5538,10 @@ impl PeerHub {
     /// call does not stack a connect.
     #[doc(hidden)]
     pub fn dial_once(&self, addr: crate::NetAddr, typ: PeerConnType) -> bool {
+        // False, so the refill notes no attempt against the address.
+        if !self.network_active() {
+            return false;
+        }
         let target = DialTarget::from_net(addr);
         let Some(claim) = self.claim_dial(&target) else {
             return false;

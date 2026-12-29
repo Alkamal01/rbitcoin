@@ -236,6 +236,11 @@ impl P2PNode {
                 if dial_shutdown.load(Ordering::SeqCst) {
                     break;
                 }
+                // Core `OpenNetworkConnection` drops a dial quietly while the
+                // network is off, so `addnode onetry` still answers null.
+                if !dial_peers.network_active() {
+                    continue;
+                }
                 let hub = dial_hub.clone();
                 let peers = dial_peers.clone();
                 let ua = dial_ua.clone();
@@ -281,7 +286,7 @@ impl P2PNode {
                 if retry_shutdown.load(Ordering::SeqCst) {
                     break;
                 }
-                if retry_hub.catch_up_running() {
+                if retry_hub.catch_up_running() || !retry_peers.network_active() {
                     continue;
                 }
                 retry_peers.redial_remembered_off_runtime().await;
@@ -438,6 +443,10 @@ impl P2PNode {
     ) -> Result<(), NetError> {
         if let Err(msg) = self.peers.trust_allows_net(peer) {
             return Err(NetError::Consensus(msg));
+        }
+        // This dial skips the queue, so it checks the flag itself.
+        if !self.peers.network_active() {
+            return Err(NetError::Protocol("network not active"));
         }
         let target = DialTarget::from_net(peer);
         let prepared = prepare_outbound_session(
