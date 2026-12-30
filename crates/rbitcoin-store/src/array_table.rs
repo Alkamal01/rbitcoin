@@ -414,7 +414,7 @@ pub fn class_c_commit_quantum() -> u64 {
     page_size() as u64
 }
 
-fn page_size() -> usize {
+pub(crate) fn page_size() -> usize {
     static PAGE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     *PAGE.get_or_init(|| {
         #[cfg(unix)]

@@ -174,21 +174,93 @@ fn cgroup_level_headroom(dir: &std::path::Path) -> Option<u64> {
     Some(limit.saturating_sub(current.saturating_sub(reclaimable)))
 }
 
+/// Linux free RAM from the files under `proc` and the cgroup v2 mount.
+#[cfg(any(debug_assertions, target_os = "linux"))]
+#[doc(hidden)]
+pub fn linux_available_bytes(
+    proc: &std::path::Path,
+    cgroup_root: &std::path::Path,
+    page_bytes: u64,
+) -> Option<u64> {
+    let read = |name: &str| std::fs::read_to_string(proc.join(name)).ok();
+    let meminfo = mem_available_from_meminfo(&read("meminfo")?)?;
+    let host = read("vmstat").and_then(|vmstat| {
+        host_available(&vmstat, &read("zoneinfo").unwrap_or_default(), page_bytes)
+    });
+    let cgroup = read("self/cgroup").and_then(|text| cgroup_headroom_bytes(cgroup_root, &text));
+    [host, cgroup].into_iter().flatten().chain([meminfo]).min()
+}
+
+/// `MemAvailable` of the whole machine, computed as the kernel does
+/// (`si_mem_available`): free pages, file cache and reclaimable kernel pages,
+/// less what the zones hold back.
+///
+/// lxcfs gives an LXC container its own `/proc/meminfo`. With no memory limit
+/// set, `MemAvailable` there is the machine's RAM less what the container
+/// uses, so RAM used outside the container reads as free. lxcfs does not
+/// replace `/proc/vmstat` or `/proc/zoneinfo`.
+#[cfg(any(debug_assertions, target_os = "linux"))]
+fn host_available(vmstat: &str, zoneinfo: &str, page_bytes: u64) -> Option<u64> {
+    let pages = |name: &str| {
+        vmstat
+            .lines()
+            .find_map(|line| line.strip_prefix(name)?.strip_prefix(' '))
+            .and_then(|n| n.trim().parse::<u64>().ok())
+    };
+    let sum = |a: &str, b: &str| pages(a).unwrap_or(0) + pages(b).unwrap_or(0);
+    let file = sum("nr_inactive_file", "nr_active_file");
+    let kernel = sum("nr_slab_reclaimable", "nr_kernel_misc_reclaimable");
+    let (low, reserve) = zone_low_and_reserve(zoneinfo);
+    let held = reserve + low.min(file / 2) + low.min(kernel / 2);
+    let usable = (pages("nr_free_pages")? + file + kernel).saturating_sub(held);
+    Some(usable.saturating_mul(page_bytes))
+}
+
+/// Pages under the low watermark, and pages the kernel keeps from user
+/// allocations (`totalreserve_pages`), over every zone of `/proc/zoneinfo`.
+#[cfg(any(debug_assertions, target_os = "linux"))]
+fn zone_low_and_reserve(zoneinfo: &str) -> (u64, u64) {
+    let (mut low, mut reserve) = (0, 0);
+    let (mut high, mut managed) = (0, 0);
+    for line in zoneinfo.lines() {
+        let Some((key, value)) = line.trim().split_once(' ') else {
+            continue;
+        };
+        let n = || value.trim().parse::<u64>().unwrap_or(0);
+        match key {
+            "low" => low += n(),
+            "high" => high = n(),
+            "managed" => managed = n(),
+            // The last of a zone's lines read here.
+            "protection:" => {
+                let most = value
+                    .split(|c: char| !c.is_ascii_digit())
+                    .filter_map(|n| n.parse::<u64>().ok())
+                    .max();
+                reserve += (most.unwrap_or(0) + high).min(managed);
+            }
+            _ => {}
+        }
+    }
+    (low, reserve)
+}
+
 /// Memory this process can still allocate.
 ///
-/// Linux: `MemAvailable`, capped by cgroup v2 headroom
-/// (`cgroup_headroom_bytes`) so `MemoryMax=` / `docker --memory` bound the
-/// worker count. Darwin: free+inactive pages. Windows: `ullAvailPhys`.
-/// Other OS: `None` (worker cap falls back to 1).
+/// Linux: the least of `MemAvailable`, the same figure for the whole machine
+/// (`/proc/vmstat`, `/proc/zoneinfo`), and cgroup v2 headroom
+/// (`cgroup_headroom_bytes`), so neither an LXC container nor `MemoryMax=` /
+/// `docker --memory` raises the worker count past the RAM there is. Darwin:
+/// free+inactive pages. Windows: `ullAvailPhys`. Other OS: `None` (worker cap
+/// falls back to 1).
 pub fn mem_available_bytes() -> Option<u64> {
     #[cfg(target_os = "linux")]
     {
-        let text = std::fs::read_to_string("/proc/meminfo").ok()?;
-        let host = mem_available_from_meminfo(&text)?;
-        let cgroup = std::fs::read_to_string("/proc/self/cgroup")
-            .ok()
-            .and_then(|t| cgroup_headroom_bytes(std::path::Path::new("/sys/fs/cgroup"), &t));
-        Some(cgroup.map_or(host, |c| host.min(c)))
+        linux_available_bytes(
+            std::path::Path::new("/proc"),
+            std::path::Path::new("/sys/fs/cgroup"),
+            crate::array_table::page_size() as u64,
+        )
     }
     #[cfg(target_os = "macos")]
     {
