@@ -63,8 +63,7 @@ fn key16_hasher_pack_map_fuse_and_constants() {
     assert_eq!(KEYS_DONE_MAGIC, b"SHKEYS02");
     assert_eq!(POST_DONE_MAGIC, b"SHPOST02");
     assert_eq!(POSTS_SPILL_MAGIC, b"SHPST01\0");
-    assert_eq!(POST_MAP_KEY_BYTES, 80);
-    assert_eq!(POST_MAP_FK_BYTES, 8);
+    assert_eq!(SH_POST_BUF_BYTES, 1 << 30);
 }
 
 #[test]
@@ -329,43 +328,16 @@ fn keys_spill_corrupt_leftover_and_any_unsorted() {
 
 #[test]
 fn posts_spill_encode_merge_and_budget() {
-    let mut map = PostPackMap::default();
-    let k4 = prefix_key(4);
-    insert_post_fk(&mut map, k4, 3);
-    insert_post_fk(&mut map, k4, 1);
-    insert_post_fk(&mut map, k4, 3);
-    assert_eq!(map.map.get(&k4).map(|v| v.as_slice()), Some(&[1u64, 3][..]));
-    assert_eq!(map.n_fks, 2);
-    let mut round = PostPackMap::default();
-    fold_posts_spill_bytes(&mut round, &encode_posts_spill(&map)).unwrap();
-    assert_eq!(
-        round.map.get(&k4).map(|v| v.as_slice()),
-        Some(&[1u64, 3][..])
-    );
-
-    let mut cap_map = PostPackMap::default();
-    let k7 = prefix_key(7);
-    insert_post_fk(&mut cap_map, k7, 2);
-    insert_post_fk(&mut cap_map, k7, 2);
-    insert_post_fk(&mut cap_map, k7, 11);
-    assert_eq!(
-        cap_map.map.get(&k7).map(|v| v.as_slice()),
-        Some(&[2u64, 11][..])
-    );
-    assert_eq!(cap_map.n_fks, 2);
-    assert_eq!(
-        cap_map.estimated_bytes(),
-        POST_MAP_KEY_BYTES + 2 * POST_MAP_FK_BYTES
-    );
-    let bytes = encode_posts_spill(&cap_map);
+    let (k4, k7) = (prefix_key(4), prefix_key(7));
+    let mut recs = vec![(k7, 11), (k4, 3), (k7, 2), (k4, 1), (k4, 3)];
+    let bytes = encode_posts_spill(&mut recs);
     assert_eq!(&bytes[0..8], POSTS_SPILL_MAGIC);
-    assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 1);
-    let mut cap_round = PostPackMap::default();
-    fold_posts_spill_bytes(&mut cap_round, &bytes).unwrap();
-    assert_eq!(
-        cap_round.map.get(&k7).map(|v| v.as_slice()),
-        Some(&[2u64, 11][..])
-    );
+    assert_eq!(u32::from_le_bytes(bytes[8..12].try_into().unwrap()), 2);
+    let mut round = PostPackMap::default();
+    fold_posts_spill_bytes(&mut round, &bytes).unwrap();
+    assert_eq!(round.map[&k4], [1, 3]);
+    assert_eq!(round.map[&k7], [2, 11]);
+    assert_eq!(round.n_fks, 4);
 
     let dir_m = TempDir::labeled("sh-post-merge-order").expect("temp");
     let (k8, k9) = (prefix_key(8), prefix_key(9));
@@ -394,53 +366,37 @@ fn posts_spill_encode_merge_and_budget() {
     );
     assert_eq!(merged.n_fks, 7);
 
-    let dir_l = TempDir::labeled("sh-post-largest").expect("temp");
-    let mut maps: Vec<PostPackMap> = (0..2).map(|_| PostPackMap::default()).collect();
-    insert_post_fk(&mut maps[0], prefix_key(1), 1);
-    insert_post_fk(&mut maps[0], prefix_key(1), 2);
-    insert_post_fk(&mut maps[1], prefix_key(2), 3);
-    let seqs: Vec<AtomicU32> = (0..2).map(|_| AtomicU32::new(0)).collect();
-    let fat = maps[0].estimated_bytes() as u64;
-    spill_largest_posts_while_over(&mut maps, fat.saturating_sub(1), |si, map| {
-        spill_post_shard_map(dir_l.path(), si, &seqs, map)
-    })
-    .unwrap();
-    assert!(maps[0].is_empty());
-    assert_eq!(maps[1].map.len(), 1);
-    let folded_l = load_post_shard_map(dir_l.path(), 0).unwrap();
-    assert_eq!(
-        folded_l.map.get(&prefix_key(1)).map(|v| v.as_slice()),
-        Some(&[1u64, 2][..])
-    );
-
-    let dir_t = TempDir::labeled("sh-tiny-post").expect("temp");
-    let mut tmaps = vec![PostPackMap::default()];
-    let tseqs = [AtomicU32::new(0)];
-    insert_post_fk(&mut tmaps[0], prefix_key(1), 1);
-    insert_post_fk(&mut tmaps[0], prefix_key(1), 2);
-    insert_post_fk(&mut tmaps[0], prefix_key(2), 3);
-    spill_largest_posts_while_over(&mut tmaps, 100, |si, map| {
-        spill_post_shard_map(dir_t.path(), si, &tseqs, map)
-    })
-    .unwrap();
-    assert!(tmaps[0].is_empty());
-    insert_post_fk(&mut tmaps[0], prefix_key(2), 4);
-    spill_all_post_maps(&mut tmaps, |si, map| {
-        spill_post_shard_map(dir_t.path(), si, &tseqs, map)
-    })
-    .unwrap();
-    assert!(unsorted_post_spill_path(dir_t.path(), 0, 0).is_file());
-    assert!(unsorted_post_spill_path(dir_t.path(), 0, 1).is_file());
-    assert!(unsorted_post_path(dir_t.path(), 0).is_dir());
-    let folded_t = load_post_shard_map(dir_t.path(), 0).unwrap();
-    assert_eq!(
-        folded_t.map.get(&prefix_key(1)).map(|v| v.as_slice()),
-        Some(&[1u64, 2][..])
-    );
-    assert_eq!(
-        folded_t.map.get(&prefix_key(2)).map(|v| v.as_slice()),
-        Some(&[3u64, 4][..])
-    );
+    // Three shards and one spill share the RAM, four records each. A buffer
+    // spills as it fills, keeps its allocation, and never grows.
+    let rec = std::mem::size_of::<PostRec>();
+    let ram = 4 * 4 * rec;
+    let mut bufs = PostBufs::new(3, ram as u64);
+    let held = |bufs: &PostBufs| -> usize { bufs.shards.iter().map(|b| b.capacity() * rec).sum() };
+    // Few shards do not make big buffers: the writer holds two more spills.
+    assert!(held(&PostBufs::new(1, SH_POST_BUF_BYTES)) <= 16 << 20);
+    let mainnet = held(&PostBufs::new(64, SH_POST_BUF_BYTES)) as u64;
+    assert!(mainnet > SH_POST_BUF_BYTES / 10 * 9 && mainnet < SH_POST_BUF_BYTES);
+    let at_start = held(&bufs);
+    let mut folded: Vec<PostPackMap> = (0..3).map(|_| PostPackMap::default()).collect();
+    let mut spills = [0usize; 3];
+    let mut take = |si: usize, bytes: Vec<u8>| {
+        assert!(at_start + bytes.len() - POSTS_SPILL_HDR <= ram);
+        spills[si] += 1;
+        fold_posts_spill_bytes(&mut folded[si], &bytes)
+    };
+    let fks: Vec<u64> = (1..=10).collect();
+    for &fk in &fks {
+        bufs.push(0, (k4, fk), |bytes| take(0, bytes)).unwrap();
+        let single = prefix_key(100 + fk as u8);
+        bufs.push(1, (single, fk), |bytes| take(1, bytes)).unwrap();
+        assert_eq!(held(&bufs), at_start);
+    }
+    bufs.finish(&mut take).unwrap();
+    assert_eq!(spills, [3, 3, 0]);
+    assert_eq!(folded[0].map[&k4], fks);
+    for &fk in &fks {
+        assert_eq!(folded[1].map[&prefix_key(100 + fk as u8)], [fk]);
+    }
 }
 
 #[test]
@@ -465,20 +421,15 @@ fn posts_spill_corrupt_padding_and_leftover_refuse() {
         other => panic!("wrong magic must refuse, got {other:?}"),
     }
 
-    let mut pad_map = PostPackMap::default();
-    insert_post_fk(&mut pad_map, prefix_key(1), 7);
-    let mut padded = encode_posts_spill(&pad_map);
+    let mut padded = encode_posts_spill(&mut vec![(prefix_key(1), 7)]);
     padded.extend_from_slice(&[0u8; 64]);
     match fold_posts_spill_bytes(&mut PostPackMap::default(), &padded) {
         Err(StoreError::Corrupt(m)) => assert!(m.contains("trailing bytes"), "{m}"),
         other => panic!("fallocate padding must refuse, got {other:?}"),
     }
 
-    let mut map = PostPackMap::default();
     let k = prefix_key(12);
-    insert_post_fk(&mut map, k, 4);
-    insert_post_fk(&mut map, k, 9);
-    let bytes = encode_posts_spill(&map);
+    let bytes = encode_posts_spill(&mut vec![(k, 4), (k, 9)]);
     let mut round = PostPackMap::default();
     fold_posts_spill_bytes(&mut round, &bytes).unwrap();
     assert_eq!(
@@ -632,6 +583,12 @@ fn sh_extract_worker_count_cap_and_env() {
         rbitcoin_store::sorted_run::workers_for_free_ram(16, 24 << 30, SH_EXTRACT_WORKER_RAM_BYTES),
         16
     );
+    // A 16 GiB host with 10.5 GiB free: the postings buffers of every worker
+    // leave 3 GiB for reads, the writer and the node.
+    let free = 21 << 29;
+    let workers = sh_extract_worker_count(None, 8, free) as u64;
+    assert_eq!(workers, 7);
+    assert!(workers * SH_POST_BUF_BYTES + (3 << 30) <= free);
     assert_eq!(sh_extract_worker_count(Some("4"), 8, 0), 4);
     assert_eq!(sh_extract_worker_count(Some("0"), 8, 0), 1);
     assert_eq!(sh_extract_worker_count(Some("9999"), 8, 0), 256);

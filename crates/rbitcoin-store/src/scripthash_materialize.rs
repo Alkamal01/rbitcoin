@@ -10,9 +10,10 @@
 //! one walk to `scripthash.head/NN` and `multi/NN.fuse8`, then unlinks
 //! `keys/NN/`. A `keys/NN` file with no valid `DONE.keys` is wiped with the
 //! previous layout. A spill whose magic is not `SHKSP01` refuses.
-//! Pass 2 keeps fuse8 only (no BDZ): same static spans and per-worker maps
-//! (`key16 → Vec<fk>`, estimate `80n+8f`), spill-largest as `SHPST01` under
-//! `post/NN/`. Pack folds those spills, then `slot_for_key16` + 2+ bodies;
+//! Pass 2 keeps fuse8 only (no BDZ): same static spans, and each worker holds
+//! one fixed buffer of `(key16, fk)` per shard ([`PostBufs`],
+//! [`SH_POST_BUF_BYTES`] in all). A full one is sorted and spilled as
+//! `SHPST01` under `post/NN/`. Pack folds those spills, then `slot_for_key16` + 2+ bodies;
 //! 1-fk after fold is `fp_singles`. A `post/NN` file refuses.
 
 use crate::error::StoreError;
@@ -80,11 +81,14 @@ pub const CLASS_A_CHUNK_FKS: u64 = 1 << 16;
 pub const POSTS_SPILL_MAGIC: &[u8; 8] = b"SHPST01\0";
 #[doc(hidden)]
 pub const POSTS_SPILL_HDR: usize = 12;
-/// Collect-map estimate: `80 × n_keys + 8 × n_fks`.
+/// What one pass 2 worker's [`PostBufs`] hold. The rest of the 1.5 GiB it is
+/// counted for ([`SH_EXTRACT_WORKER_RAM_BYTES`]) is for its reads, the spills
+/// the writer holds, and the running node.
 #[doc(hidden)]
-pub const POST_MAP_KEY_BYTES: usize = 80;
-#[doc(hidden)]
-pub const POST_MAP_FK_BYTES: usize = 8;
+pub const SH_POST_BUF_BYTES: u64 = 1 << 30;
+/// Most one shard's buffer holds, so a head of few shards neither reserves
+/// nor spills [`SH_POST_BUF_BYTES`] in a few huge pieces.
+const SH_POST_SHARD_BUF_MAX: u64 = 16 << 20;
 
 /// One extract worker: BDZ `g` + fuse + maps (~1.5 GiB).
 pub const SH_EXTRACT_WORKER_RAM_BYTES: u64 = 3 << 29;
@@ -662,39 +666,30 @@ impl SpillKind {
     }
 }
 
-/// Per-shard spill map: the two map types share this directory protocol, not
-/// their codec.
-pub(crate) trait SpillMap: Default {
+/// What the spill writer takes: a keys map, or postings a worker has already
+/// encoded. They share this directory protocol, not their codec.
+pub(crate) trait SpillBody {
     fn is_empty(&self) -> bool;
-    fn estimated_bytes(&self) -> u64;
-    fn encode(&self) -> Vec<u8>;
+    fn encode(self) -> Vec<u8>;
 }
 
-impl SpillMap for Key16PackMap {
+impl SpillBody for Key16PackMap {
     fn is_empty(&self) -> bool {
         HashMap::is_empty(self)
     }
 
-    fn estimated_bytes(&self) -> u64 {
-        keys_map_estimated_bytes(self)
-    }
-
-    fn encode(&self) -> Vec<u8> {
-        encode_keys_spill(self)
+    fn encode(self) -> Vec<u8> {
+        encode_keys_spill(&self)
     }
 }
 
-impl SpillMap for PostPackMap {
+impl SpillBody for Vec<u8> {
     fn is_empty(&self) -> bool {
-        PostPackMap::is_empty(self)
+        Vec::is_empty(self)
     }
 
-    fn estimated_bytes(&self) -> u64 {
-        PostPackMap::estimated_bytes(self) as u64
-    }
-
-    fn encode(&self) -> Vec<u8> {
-        encode_posts_spill(self)
+    fn encode(self) -> Vec<u8> {
+        self
     }
 }
 
@@ -735,15 +730,14 @@ fn next_spill_seq(kind: SpillKind, dir: &Path, shard: usize) -> Result<u32, Stor
     Ok(max_seq.map(|s| s.saturating_add(1)).unwrap_or(0))
 }
 
-fn write_spill<M: SpillMap>(
+fn write_spill(
     kind: SpillKind,
     dir: &Path,
     shard: usize,
     seq: u32,
-    map: &M,
+    bytes: &[u8],
 ) -> Result<(), StoreError> {
-    let path = kind.spill_path(dir, shard, seq);
-    crate::file::write_tmp_rename(&path, &map.encode())
+    crate::file::write_tmp_rename(&kind.spill_path(dir, shard, seq), bytes)
 }
 
 fn unlink_spill_shard(kind: SpillKind, dir: &Path, shard: usize) {
@@ -755,38 +749,7 @@ fn unlink_spill_shard(kind: SpillKind, dir: &Path, shard: usize) {
     }
 }
 
-fn total_estimated<M: SpillMap>(maps: &[M]) -> u64 {
-    maps.iter().map(SpillMap::estimated_bytes).sum()
-}
-
-fn spill_largest_while_over<M: SpillMap>(
-    maps: &mut [M],
-    budget: u64,
-    largest: impl Fn(&[M]) -> Option<usize>,
-    mut spill: impl FnMut(usize, M) -> Result<(), StoreError>,
-) -> Result<(), StoreError> {
-    while total_estimated(maps) >= budget {
-        let Some(si) = largest(maps) else {
-            break;
-        };
-        let taken = std::mem::take(&mut maps[si]);
-        spill(si, taken)?;
-    }
-    Ok(())
-}
-
-fn spill_all_maps<M: SpillMap>(
-    maps: &mut [M],
-    mut spill: impl FnMut(usize, M) -> Result<(), StoreError>,
-) -> Result<(), StoreError> {
-    for (si, local) in maps.iter_mut().enumerate() {
-        let taken = std::mem::take(local);
-        spill(si, taken)?;
-    }
-    Ok(())
-}
-
-fn spill_map_from_seq<M: SpillMap>(
+fn spill_map_from_seq<M: SpillBody>(
     kind: SpillKind,
     dir: &Path,
     shard: usize,
@@ -797,7 +760,7 @@ fn spill_map_from_seq<M: SpillMap>(
         return Ok(());
     }
     let seq = seqs[shard].fetch_add(1, Ordering::Relaxed);
-    write_spill(kind, dir, shard, seq, &map)
+    write_spill(kind, dir, shard, seq, &map.encode())
 }
 
 type SpillChannel<M> = (SyncSender<(usize, M)>, Receiver<(usize, M)>);
@@ -806,7 +769,7 @@ fn spill_channel<M>() -> SpillChannel<M> {
     mpsc::sync_channel(1)
 }
 
-fn send_spill<M: SpillMap>(
+fn send_spill<M: SpillBody>(
     kind: SpillKind,
     tx: &SyncSender<(usize, M)>,
     shard: usize,
@@ -819,7 +782,7 @@ fn send_spill<M: SpillMap>(
         .map_err(|_| StoreError::Corrupt(kind.stopped()))
 }
 
-fn spill_writer<M: SpillMap + Send>(
+fn spill_writer<M: SpillBody + Send>(
     kind: SpillKind,
     rx: Receiver<(usize, M)>,
     dir: &Path,
@@ -861,7 +824,7 @@ pub fn write_keys_spill(
     seq: u32,
     map: &Key16PackMap,
 ) -> Result<(), StoreError> {
-    write_spill(SpillKind::Keys, dir, shard, seq, map)
+    write_spill(SpillKind::Keys, dir, shard, seq, &encode_keys_spill(map))
 }
 
 #[doc(hidden)]
@@ -901,33 +864,9 @@ pub struct PostPackMap {
     pub n_fks: usize,
 }
 
-impl PostPackMap {
-    #[doc(hidden)]
-    pub fn estimated_bytes(&self) -> usize {
-        self.map
-            .len()
-            .saturating_mul(POST_MAP_KEY_BYTES)
-            .saturating_add(self.n_fks.saturating_mul(POST_MAP_FK_BYTES))
-    }
-
-    #[doc(hidden)]
-    pub fn is_empty(&self) -> bool {
-        self.map.is_empty()
-    }
-}
-
 #[doc(hidden)]
 pub fn refuse_posts_leftover() -> StoreError {
     StoreError::Corrupt(INDEX_REFUSE_POST_LEFTOVER)
-}
-
-#[doc(hidden)]
-pub fn largest_posts_shard(maps: &[PostPackMap]) -> Option<usize> {
-    maps.iter()
-        .enumerate()
-        .filter(|(_, m)| !m.is_empty())
-        .max_by_key(|(_, m)| m.estimated_bytes())
-        .map(|(i, _)| i)
 }
 
 #[doc(hidden)]
@@ -935,37 +874,59 @@ pub fn fks_strictly_increasing(fks: &[u64]) -> bool {
     fks.windows(2).all(|w| w[0] < w[1])
 }
 
-/// Keep `Vec<fk>` strictly increasing. Scan order appends; an older fk inserts.
+/// One pass 2 worker's records: a buffer per shard, allocated once and never
+/// grown. A full one is sorted, encoded, and handed to `spill` as its bytes,
+/// and then takes records again, so no buffer waits for the writer.
 #[doc(hidden)]
-pub fn insert_post_fk(map: &mut PostPackMap, key: ShHeadKey, fk: u64) {
-    if fk == 0 {
-        return;
+pub struct PostBufs {
+    pub shards: Vec<Vec<PostRec>>,
+}
+
+#[doc(hidden)]
+pub type PostRec = (ShHeadKey, u64);
+
+impl PostBufs {
+    /// The buffers and one spill of any of them fit in `ram` bytes.
+    #[doc(hidden)]
+    pub fn new(n_shards: usize, ram: u64) -> Self {
+        let bytes = (ram / (n_shards as u64 + 1)).min(SH_POST_SHARD_BUF_MAX);
+        let cap = bytes as usize / std::mem::size_of::<PostRec>();
+        Self {
+            shards: (0..n_shards)
+                .map(|_| Vec::with_capacity(cap.max(1)))
+                .collect(),
+        }
     }
-    match map.map.entry(key) {
-        Entry::Vacant(v) => {
-            v.insert(vec![fk]);
-            map.n_fks = map.n_fks.saturating_add(1);
+
+    #[doc(hidden)]
+    pub fn push(
+        &mut self,
+        shard: usize,
+        rec: PostRec,
+        spill: impl FnOnce(Vec<u8>) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        let buf = &mut self.shards[shard];
+        buf.push(rec);
+        if buf.len() < buf.capacity() {
+            return Ok(());
         }
-        Entry::Occupied(mut o) => {
-            let v = o.get_mut();
-            if let Some(last) = v.last().copied() {
-                if fk > last {
-                    v.push(fk);
-                    map.n_fks = map.n_fks.saturating_add(1);
-                    return;
-                }
-                if fk == last {
-                    return;
-                }
-            }
-            match v.binary_search(&fk) {
-                Ok(_) => {}
-                Err(i) => {
-                    v.insert(i, fk);
-                    map.n_fks = map.n_fks.saturating_add(1);
-                }
+        let bytes = encode_posts_spill(buf);
+        buf.clear();
+        spill(bytes)
+    }
+
+    /// Spill what is left, each shard's buffer freed before the next.
+    #[doc(hidden)]
+    pub fn finish(
+        self,
+        mut spill: impl FnMut(usize, Vec<u8>) -> Result<(), StoreError>,
+    ) -> Result<(), StoreError> {
+        for (si, mut buf) in self.shards.into_iter().enumerate() {
+            if !buf.is_empty() {
+                spill(si, encode_posts_spill(&mut buf))?;
             }
         }
+        Ok(())
     }
 }
 
@@ -1040,28 +1001,27 @@ pub fn fold_post_map(dst: &mut PostPackMap, src: PostPackMap) {
     }
 }
 
+/// Sort `recs` in place and encode them. A create that pays a script twice
+/// is one fk.
 #[doc(hidden)]
-pub fn encode_posts_spill(map: &PostPackMap) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(
-        POSTS_SPILL_HDR
-            + map
-                .map
-                .len()
-                .saturating_mul(KEY16_LEN + 8)
-                .saturating_add(map.n_fks.saturating_mul(8)),
-    );
+pub fn encode_posts_spill(recs: &mut Vec<PostRec>) -> Vec<u8> {
+    recs.sort_unstable();
+    recs.dedup();
+    let mut bytes = Vec::with_capacity(POSTS_SPILL_HDR + std::mem::size_of_val(&recs[..]));
     bytes.extend_from_slice(POSTS_SPILL_MAGIC);
-    bytes.extend_from_slice(&(map.map.len() as u32).to_le_bytes());
-    for (k, fks) in &map.map {
-        debug_assert!(fks_strictly_increasing(fks));
-        bytes.extend_from_slice(k);
-        write_uleb128(&mut bytes, fks.len() as u64);
+    bytes.extend_from_slice(&[0u8; POSTS_SPILL_HDR - 8]);
+    let mut n_keys = 0u32;
+    for list in recs.chunk_by(|a, b| a.0 == b.0) {
+        n_keys += 1;
+        bytes.extend_from_slice(&list[0].0);
+        write_uleb128(&mut bytes, list.len() as u64);
         let mut prev = 0u64;
-        for &fk in fks {
-            write_uleb128(&mut bytes, fk.saturating_sub(prev));
+        for &(_, fk) in list {
+            write_uleb128(&mut bytes, fk - prev);
             prev = fk;
         }
     }
+    bytes[8..POSTS_SPILL_HDR].copy_from_slice(&n_keys.to_le_bytes());
     bytes
 }
 
@@ -1132,76 +1092,8 @@ pub fn load_post_shard_map(dir: &Path, shard: usize) -> Result<PostPackMap, Stor
 }
 
 #[doc(hidden)]
-pub fn write_posts_spill(
-    dir: &Path,
-    shard: usize,
-    seq: u32,
-    map: &PostPackMap,
-) -> Result<(), StoreError> {
-    write_spill(SpillKind::Posts, dir, shard, seq, map)
-}
-
-#[doc(hidden)]
 pub fn next_post_spill_seq(dir: &Path, shard: usize) -> Result<u32, StoreError> {
     next_spill_seq(SpillKind::Posts, dir, shard)
-}
-
-#[doc(hidden)]
-pub fn spill_post_shard_map(
-    dir: &Path,
-    shard: usize,
-    seqs: &[AtomicU32],
-    map: PostPackMap,
-) -> Result<(), StoreError> {
-    spill_map_from_seq(SpillKind::Posts, dir, shard, seqs, map)
-}
-
-#[doc(hidden)]
-pub fn spill_largest_posts_while_over(
-    maps: &mut [PostPackMap],
-    budget: u64,
-    mut spill: impl FnMut(usize, PostPackMap) -> Result<(), StoreError>,
-) -> Result<(), StoreError> {
-    spill_largest_while_over(maps, budget, largest_posts_shard, &mut spill)
-}
-
-#[doc(hidden)]
-pub fn spill_all_post_maps(
-    maps: &mut [PostPackMap],
-    mut spill: impl FnMut(usize, PostPackMap) -> Result<(), StoreError>,
-) -> Result<(), StoreError> {
-    spill_all_maps(maps, &mut spill)
-}
-
-#[doc(hidden)]
-pub type PostSpillJob = (usize, PostPackMap);
-#[doc(hidden)]
-pub type PostSpillTx = SyncSender<PostSpillJob>;
-#[doc(hidden)]
-pub type PostSpillRx = Receiver<PostSpillJob>;
-
-#[doc(hidden)]
-pub fn posts_spill_channel() -> (PostSpillTx, PostSpillRx) {
-    spill_channel()
-}
-
-#[doc(hidden)]
-pub fn send_posts_spill(
-    tx: &PostSpillTx,
-    shard: usize,
-    map: PostPackMap,
-) -> Result<(), StoreError> {
-    send_spill(SpillKind::Posts, tx, shard, map)
-}
-
-#[doc(hidden)]
-pub fn posts_spill_writer(
-    rx: PostSpillRx,
-    dir: &Path,
-    seqs: &[AtomicU32],
-    err: &Mutex<Option<StoreError>>,
-) {
-    spill_writer(SpillKind::Posts, rx, dir, seqs, err)
 }
 
 #[doc(hidden)]
@@ -1216,13 +1108,17 @@ pub fn write_post_spill_entries(
     seq: u32,
     items: &[(ShHeadKey, &[u64])],
 ) -> Result<(), StoreError> {
-    let mut map = PostPackMap::default();
-    for &(k, fks) in items {
-        for &fk in fks {
-            insert_post_fk(&mut map, k, fk);
-        }
-    }
-    write_posts_spill(dir, shard, seq, &map)
+    let mut recs: Vec<PostRec> = items
+        .iter()
+        .flat_map(|&(k, fks)| fks.iter().map(move |&fk| (k, fk)))
+        .collect();
+    write_spill(
+        SpillKind::Posts,
+        dir,
+        shard,
+        seq,
+        &encode_posts_spill(&mut recs),
+    )
 }
 
 #[cfg(debug_assertions)]
@@ -1263,7 +1159,13 @@ pub fn spill_largest_keys_while_over(
     budget: u64,
     mut spill: impl FnMut(usize, Key16PackMap) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
-    spill_largest_while_over(maps, budget, largest_keys_shard, &mut spill)
+    while maps.iter().map(keys_map_estimated_bytes).sum::<u64>() >= budget {
+        let Some(si) = largest_keys_shard(maps) else {
+            break;
+        };
+        spill(si, std::mem::take(&mut maps[si]))?;
+    }
+    Ok(())
 }
 
 #[doc(hidden)]
@@ -1271,7 +1173,10 @@ pub fn spill_all_keys_maps(
     maps: &mut [Key16PackMap],
     mut spill: impl FnMut(usize, Key16PackMap) -> Result<(), StoreError>,
 ) -> Result<(), StoreError> {
-    spill_all_maps(maps, &mut spill)
+    for (si, local) in maps.iter_mut().enumerate() {
+        spill(si, std::mem::take(local))?;
+    }
+    Ok(())
 }
 
 /// One in-flight map. The next spill blocks until the writer takes this one.
@@ -1807,7 +1712,7 @@ pub fn collect_posts_from_txs(
     }
     fs::create_dir_all(dir.join(POST_SUBDIR)).map_err(|e| StoreError::io(dir, e))?;
     let fuses = Arc::new(open_multi_fuses(dir, n_shards)?);
-    let budget = SH_EXTRACT_WORKER_RAM_BYTES;
+    let budget = SH_POST_BUF_BYTES;
     let seqs: Vec<AtomicU32> = {
         let mut v = Vec::with_capacity(n_shards);
         for si in 0..n_shards {
@@ -1831,8 +1736,8 @@ pub fn collect_posts_from_txs(
             "store: scripthash postings collect start workers={n_workers} budget_MiB={} fk={first}..{last}",
             budget / (1 << 20)
         );
-        let (tx, rx) = posts_spill_channel();
-        scope.spawn(|| posts_spill_writer(rx, dir, &seqs, &err));
+        let (tx, rx) = spill_channel::<Vec<u8>>();
+        scope.spawn(|| spill_writer(SpillKind::Posts, rx, dir, &seqs, &err));
         for &(span_lo, span_hi) in &spans {
             let tx = tx.clone();
             let fuses = Arc::clone(&fuses);
@@ -1844,8 +1749,7 @@ pub fn collect_posts_from_txs(
             let err = &err;
             let last_status = &last_status;
             scope.spawn(move || {
-                let mut locals: Vec<PostPackMap> =
-                    (0..n_shards).map(|_| PostPackMap::default()).collect();
+                let mut bufs = PostBufs::new(n_shards, budget);
                 let mut tally = CollectTally::new(n_shards);
                 for (lo, hi) in chunk_ranges(span_lo, span_hi, CLASS_A_CHUNK_FKS) {
                     if check_cancel(cancel, "scripthash postings collect").is_err() {
@@ -1868,7 +1772,9 @@ pub fn collect_posts_from_txs(
                         if !fuse.contains(mix.mix(&key)) {
                             return Ok(());
                         }
-                        insert_post_fk(&mut locals[si], key, fk.0);
+                        bufs.push(si, (key, fk.0), |bytes| {
+                            send_spill(SpillKind::Posts, &tx, si, bytes)
+                        })?;
                         tally.hits = tally.hits.saturating_add(1);
                         tally.per[si] = tally.per[si].saturating_add(1);
                         Ok(())
@@ -1876,17 +1782,6 @@ pub fn collect_posts_from_txs(
                     flush_collect_tally(&mut tally, recs, Some(hits), Some(per));
                     if let Err(e) = r {
                         *err.lock().unwrap() = Some(e);
-                        break;
-                    }
-                    if let Err(e) =
-                        spill_largest_posts_while_over(&mut locals, budget, |si, map| {
-                            send_posts_spill(&tx, si, map)
-                        })
-                    {
-                        let mut g = err.lock().unwrap();
-                        if g.is_none() {
-                            *g = Some(e);
-                        }
                         break;
                     }
                     let done = note_scanned_fks(scanned, lo, hi);
@@ -1907,8 +1802,8 @@ pub fn collect_posts_from_txs(
                     rbitcoin_log::info!(
                         "store: scripthash postings collect flush span={span_lo}..{span_hi}"
                     );
-                    if let Err(e) = spill_all_post_maps(&mut locals, |si, map| {
-                        send_posts_spill(&tx, si, map)
+                    if let Err(e) = bufs.finish(|si, bytes| {
+                        send_spill(SpillKind::Posts, &tx, si, bytes)
                     }) {
                         let mut g = err.lock().unwrap();
                         if g.is_none() {
@@ -1989,7 +1884,7 @@ pub fn pack_post_shard(
     check_cancel(cancel, "scripthash unsorted shard pack")?;
     let mut session = table.pack_shard_session(shard)?;
     let map = load_post_shard_map(unsorted_dir, shard)?;
-    if map.is_empty() {
+    if map.map.is_empty() {
         return session.finish_pack();
     }
     let n_shards = table.head_shard_count().max(1);

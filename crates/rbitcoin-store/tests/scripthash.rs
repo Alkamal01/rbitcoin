@@ -3072,7 +3072,7 @@ fn check_unsorted_collect_and_merge_contracts() {
     assert!(
         info.iter()
             .any(|m| m.contains("scripthash keys collect start workers=")
-                && m.contains("budget_MiB=")),
+                && m.contains("budget_MiB=1536 ")),
         "keys collect workers and budget, got {info:?}"
     );
     let merge_starts: Vec<&str> = info
@@ -3215,7 +3215,7 @@ fn unsorted_collect_merge_mphf_and_postings_pipeline() {
         .unwrap();
     });
     assert!(post_info.iter().any(|m| {
-        m.contains("scripthash postings collect start workers=") && m.contains("budget_MiB=")
+        m.contains("scripthash postings collect start workers=") && m.contains("budget_MiB=1024 ")
     }));
     let posted = decode_post_keys(&udir, si);
     assert!(
