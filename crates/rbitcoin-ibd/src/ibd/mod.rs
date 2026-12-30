@@ -751,6 +751,12 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
             if (self.cancelled)() {
                 return Err(NoFirstPeer::Cancelled);
             }
+            if self.wait_network_on().await? {
+                // Nothing was dialed while off: search from the start.
+                tried.clear();
+                waves = 0;
+                dark = 0;
+            }
             waves += 1;
             self.peer_sess.pull_shared();
             let wave = self.dials.start_wave(
@@ -773,6 +779,9 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
                     wave.len(),
                     tried.len()
                 );
+                continue;
+            }
+            if network_off(self.perms) {
                 continue;
             }
             if cfg.peerless == Peerless::GiveUp {
@@ -803,6 +812,21 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
         }
         self.slots.sort_by_key(|s| s.id);
         Ok((self.slots, self.cooldown, self.strikes))
+    }
+
+    /// While `setnetworkactive false` holds, wait for it to clear instead
+    /// of counting the empty waves as a dark network. True if it waited.
+    async fn wait_network_on(&mut self) -> Result<bool, NoFirstPeer> {
+        let Some(p) = self.perms.filter(|p| !p.network_active()) else {
+            return Ok(false);
+        };
+        while !p.network_active() {
+            if (self.cancelled)() {
+                return Err(NoFirstPeer::Cancelled);
+            }
+            let _ = tokio::time::timeout(Duration::from_millis(50), p.wait_network_active()).await;
+        }
+        Ok(true)
     }
 
     fn found_or_i2p_room(&mut self) -> bool {
@@ -1493,7 +1517,11 @@ pub async fn ibd_outcome_cancellable(
             let settled = dials.settle();
             if added > 0 || settled {
                 let alive_now = st.slots.iter().filter(|s| s.alive).count();
-                dark_redial_empty = dark_empty_after(dark_redial_empty, added, alive_now > 0);
+                // An empty round while the network is off is not a dark one:
+                // redial keeps its turn, so catch-up waits for the network.
+                if !network_off(st.perms.as_deref()) {
+                    dark_redial_empty = dark_empty_after(dark_redial_empty, added, alive_now > 0);
+                }
                 if added > 0 {
                     book_spent = false;
                     info!("ibd: redial added {added} peer(s); live={alive_now}");
