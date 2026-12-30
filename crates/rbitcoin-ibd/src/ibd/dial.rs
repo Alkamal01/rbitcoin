@@ -219,12 +219,23 @@ pub enum DialFailKind {
     /// strike, so the address is dialable again the moment the ban
     /// is lifted.
     Banned,
+    /// Refused because `setnetworkactive false` held: a policy outcome
+    /// like [`Self::Banned`], with nothing recorded against the address.
+    NetworkOff,
+}
+
+impl DialFailKind {
+    /// A refusal by local policy, not a transport outcome.
+    pub fn is_policy(self) -> bool {
+        matches!(self, Self::Banned | Self::NetworkOff)
+    }
 }
 
 #[doc(hidden)]
 pub fn classify_dial_err(e: &NetError) -> DialFailKind {
     match e {
         NetError::Protocol("banned") => DialFailKind::Banned,
+        NetError::Protocol(rbitcoin_net::NETWORK_NOT_ACTIVE) => DialFailKind::NetworkOff,
         e if e.peer_lacks_v2() => DialFailKind::Incompatible,
         _ => DialFailKind::Network,
     }
@@ -529,13 +540,13 @@ pub fn apply_dial_result(
     now: Instant,
 ) {
     for &addr in &result.attempted {
-        // A ban refusal is not an attempt outcome either: the recent-
-        // attempt window must not keep the address out of selection
-        // once the ban is lifted.
+        // A ban or network-off refusal is not an attempt outcome either:
+        // the recent-attempt window must not keep the address out of
+        // selection once the ban is lifted or the network is back.
         if result
             .failed
             .iter()
-            .any(|&(a, k)| a == addr && k == DialFailKind::Banned)
+            .any(|&(a, k)| a == addr && k.is_policy())
         {
             continue;
         }
@@ -546,7 +557,7 @@ pub fn apply_dial_result(
         addr_cooldown.remove(&s.net);
     }
     for &(addr, kind) in &result.failed {
-        if kind == DialFailKind::Banned {
+        if kind.is_policy() {
             // A policy refusal says nothing about the transport: no
             // failure flag, no cooldown, no strike.
             continue;

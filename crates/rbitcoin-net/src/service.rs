@@ -446,7 +446,7 @@ impl P2PNode {
         }
         // This dial skips the queue, so it checks the flag itself.
         if !self.peers.network_active() {
-            return Err(NetError::Protocol("network not active"));
+            return Err(NetError::Protocol(crate::NETWORK_NOT_ACTIVE));
         }
         let target = DialTarget::from_net(peer);
         let prepared = prepare_outbound_session(

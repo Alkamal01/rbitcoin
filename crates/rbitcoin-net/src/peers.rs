@@ -4759,9 +4759,9 @@ impl PeerHub {
     /// `ban_add` scans the live table under the same lock, so a ban added at
     /// any moment either refuses this publication or sees the published
     /// row and disconnects it. Refused as `Disconnected` when `from` was
-    /// stopped or the network is off: [`Self::disconnect_id`] stops a row
-    /// under the live-table lock, so it too either refuses this or finds
-    /// the published row.
+    /// stopped, and as [`crate::NETWORK_NOT_ACTIVE`] when the network is off:
+    /// [`Self::disconnect_id`] stops a row under the live-table lock, so it
+    /// too either refuses this or finds the published row.
     /// The caller drops the connecting row.
     pub fn register_handshaken_net(
         self: &Arc<Self>,
@@ -4815,8 +4815,11 @@ impl PeerHub {
         peer.mark_handshake_complete();
         {
             let mut live = self.live.write().unwrap_or_else(|e| e.into_inner());
-            if from.disconnect_requested() || !self.network_active() {
+            if from.disconnect_requested() {
                 return Err(NetError::Disconnected);
+            }
+            if !self.network_active() {
+                return Err(NetError::Protocol(crate::NETWORK_NOT_ACTIVE));
             }
             // Not `unregister` first: `from` never relayed a tx, and an orphan
             // erase queued for its id would hit the row put here.
