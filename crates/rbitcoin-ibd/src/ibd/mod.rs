@@ -792,7 +792,8 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
                     continue;
                 }
                 self.gather(Self::found_or_all_ended).await?;
-                if self.slots.is_empty() {
+                // The network may have gone off during that wait.
+                if self.slots.is_empty() && !network_off(self.perms) {
                     return Err(NoFirstPeer::GaveUp);
                 }
                 continue;
@@ -1517,11 +1518,7 @@ pub async fn ibd_outcome_cancellable(
             let settled = dials.settle();
             if added > 0 || settled {
                 let alive_now = st.slots.iter().filter(|s| s.alive).count();
-                // An empty round while the network is off is not a dark one:
-                // redial keeps its turn, so catch-up waits for the network.
-                if !network_off(st.perms.as_deref()) {
-                    dark_redial_empty = dark_empty_after(dark_redial_empty, added, alive_now > 0);
-                }
+                dark_redial_empty = dark_empty_after(dark_redial_empty, added, alive_now > 0);
                 if added > 0 {
                     book_spent = false;
                     info!("ibd: redial added {added} peer(s); live={alive_now}");
@@ -1551,6 +1548,7 @@ pub async fn ibd_outcome_cancellable(
             };
             if dials.can_start_wave()
                 && alive_n < target
+                && !network_off(st.perms.as_deref())
                 && may_spawn_redial(alive_n, dark_redial_empty, cfg.peerless)
                 && !peer_sess.book().is_empty()
                 && last_redial.elapsed() >= redial_interval
@@ -1711,7 +1709,8 @@ pub async fn ibd_outcome_cancellable(
                 }
             }
             // All peers dead — never treat mid-chain peer death as catch-up complete.
-            if st.slots.iter().all(|s| !s.alive) {
+            // With the network off nothing is dialed, so wait for it instead.
+            if st.slots.iter().all(|s| !s.alive) && !network_off(st.perms.as_deref()) {
                 let tip_h = hub.tip_height().unwrap_or(0);
                 match all_peers_dead_action(st, tip_h, dials.in_flight(), cfg.peerless) {
                     AllPeersDead::CatchupComplete => {

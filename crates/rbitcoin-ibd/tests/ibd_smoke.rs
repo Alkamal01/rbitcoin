@@ -510,6 +510,20 @@ async fn ibd_waits_out_network_off() {
             }
         }
         node.peers.set_network_active(false);
+        // Catch-up drops the peer itself: read until the node closes it.
+        let closed = async {
+            while reader
+                .read_frame_with_progress(bitcoin::p2p::Magic::REGTEST, |_, _| {}, |_| Ok(()))
+                .await
+                .is_ok()
+            {}
+        };
+        tokio::select! {
+            r = &mut sync => panic!("catch-up ended while the network was off: {r:?}"),
+            c = tokio::time::timeout(Duration::from_secs(5), closed) => {
+                c.expect("catch-up closes its peer when the network goes off");
+            }
+        }
         // Several catch-up turns with no live peer and nothing to dial.
         tokio::select! {
             r = &mut sync => panic!("catch-up gave up while the network was off: {r:?}"),
