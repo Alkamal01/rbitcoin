@@ -4775,7 +4775,7 @@ impl PeerHub {
     /// `ban_add` scans the live table under the same lock, so a ban added at
     /// any moment either refuses this publication or sees the published
     /// row and disconnects it. Refused as `Disconnected` when `from` was
-    /// stopped, and as [`crate::NETWORK_NOT_ACTIVE`] when the network is off:
+    /// stopped, and as `network not active` when the network is off:
     /// [`Self::disconnect_id`] stops a row under the live-table lock, so it
     /// too either refuses this or finds the published row.
     /// The caller drops the connecting row.
