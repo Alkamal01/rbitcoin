@@ -339,9 +339,12 @@ network traffic.
 Add memory limits only from a separate, host-specific capacity plan. An
 undersized limit can terminate the node or make IBD impractically slow. The
 scripthash extract and `tx.head` rebuild size their worker pools from the
-smaller of `MemAvailable` and the cgroup v2 headroom (`MemoryMax=`,
-`MemoryHigh=`), so a limit lowers parallelism instead of inviting the OOM
-killer. One extract worker still needs about 1.5 GiB.
+smallest of `MemAvailable`, the same figure for the whole machine (from
+`/proc/vmstat` and `/proc/zoneinfo`),
+and the cgroup v2 headroom (`MemoryMax=`, `MemoryHigh=`), so a limit lowers
+parallelism instead of inviting the OOM killer. In an LXC container with no
+limit, `MemAvailable` leaves out RAM used outside the container, and the
+whole-machine figure counts it. One extract worker still needs about 1.5 GiB.
 
 I/O priority is also storage-stack dependent. Linux currently implements
 per-process I/O priorities in the `bfq` and `mq-deadline` schedulers; `none`

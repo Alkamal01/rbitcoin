@@ -42,6 +42,67 @@ fn mem_available_bytes_is_some_on_linux_macos_windows() {
 
 const GIB: u64 = 1 << 30;
 
+/// `/proc` of an idle unlimited LXC container on a 16 GiB laptop (#3044).
+/// lxcfs reports all but 28 MiB of the machine's RAM as available. The kernel,
+/// from the same pages and zones, would report 11.5 GiB.
+#[test]
+fn ram_used_outside_a_container_is_not_free() {
+    const LXCFS: u64 = 16_181_599 * 1024;
+    const VMSTAT: &str = "nr_free_pages 127774\nnr_free_pages_blocks 45568\n\
+        nr_inactive_anon 211405\nnr_inactive_file 1447572\nnr_active_file 1604195\n\
+        nr_slab_reclaimable 96799\nnr_kernel_misc_reclaimable 0\n";
+    let zone = |name: &str, low: u64, high: u64, managed: u64, protection: &str| {
+        format!(
+            "Node 0, zone {name}\n  pages free 1\n        low      {low}\n        high     {high}\n        \
+             managed  {managed}\n        protection: ({protection})\n    cpu: 0\n              high:     7313\n"
+        )
+    };
+    let zoneinfo = zone("DMA", 64, 112, 3840, "0, 2102, 15813, 15813, 15813")
+        + &zone("DMA32", 8972, 15700, 538254, "0, 0, 13711, 13711, 13711")
+        + &zone("Normal", 58511, 102387, 3510088, "0, 0, 0, 0, 0")
+        + &zone("Movable", 32, 32, 0, "0, 0, 0, 0, 0");
+
+    let tmp = rbitcoin_store::testutil::TempDir::labeled("proc-lxc").expect("tmp");
+    let (proc, cgroup) = (tmp.path.join("proc"), tmp.path.join("cgroup"));
+    std::fs::create_dir_all(proc.join("self")).expect("proc dir");
+    let put = |name: &str, text: &str| std::fs::write(proc.join(name), text).expect("proc file");
+    let free = || linux_available_bytes(&proc, &cgroup, 4096);
+
+    put("self/cgroup", SERVICE);
+    assert_eq!(free(), None);
+    put("meminfo", "MemAvailable:   16181599 kB\n");
+    assert_eq!(free(), Some(LXCFS), "no vmstat to compare with");
+    put("vmstat", VMSTAT);
+    let pages = 127_774 + 1_447_572 + 1_604_195 + 96_799;
+    assert_eq!(free(), Some(pages * 4096), "no zones to hold any back");
+
+    put("zoneinfo", &zoneinfo);
+    let reserve = 3840 + (13711 + 15700) + 102_387;
+    let low = 64 + 8972 + 58511 + 32;
+    let host = (pages - reserve - low - 96_799 / 2) * 4096;
+    assert_eq!(free(), Some(host));
+    let worker = rbitcoin_store::scripthash_materialize::SH_EXTRACT_WORKER_RAM_BYTES;
+    assert_eq!(workers_for_free_ram(8, pages * 4096, worker), 8);
+    assert_eq!(workers_for_free_ram(8, host, worker), 7);
+    assert_eq!(
+        linux_available_bytes(&proc, &cgroup, 16384),
+        Some(LXCFS),
+        "MemAvailable is the lesser"
+    );
+
+    let max = (4 * GIB).to_string();
+    cgroup_level(&cgroup, "system.slice/rbitcoin.service", &max, "max", GIB);
+    assert_eq!(free(), Some(3 * GIB), "a cgroup limit still bounds both");
+
+    put("vmstat", "nr_inactive_file 1\n");
+    std::fs::remove_dir_all(&cgroup).expect("drop limit");
+    assert_eq!(
+        free(),
+        Some(LXCFS),
+        "a vmstat without free pages is not a figure"
+    );
+}
+
 fn cgroup_level(root: &std::path::Path, rel: &str, max: &str, high: &str, current: u64) {
     let dir = root.join(rel);
     std::fs::create_dir_all(&dir).expect("cgroup dir");
