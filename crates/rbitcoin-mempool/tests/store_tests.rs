@@ -1493,7 +1493,7 @@ fn debug_removal_supersedes_pending_and_settled_admit_marks() {
 #[cfg(debug_assertions)]
 #[test]
 fn debug_torn_page_death_flush_retry_and_latched_compact() {
-    use rbitcoin_store::page_guard::fail_next_mark_dir_sync;
+    use rbitcoin_store::io_handle::{arm_fail_dir_sync_after, FaultGuard};
 
     // 1. Cross-page slot 170: death flush preserves page-8192 armed admit image.
     let dir = tmp_dir();
@@ -1603,8 +1603,11 @@ fn debug_torn_page_death_flush_retry_and_latched_compact() {
     mp.flush().unwrap();
     mp.mark_slot_dead(gone).unwrap();
     let guard = dir.join("guard");
-    fail_next_mark_dir_sync(&guard);
-    assert!(mp.sync_deaths().is_err());
+    {
+        let _g = FaultGuard::thread();
+        arm_fail_dir_sync_after(2, 1);
+        assert!(mp.sync_deaths().is_err());
+    }
     assert!(!guard.join("flush").exists());
     assert!(mp
         .compact()
