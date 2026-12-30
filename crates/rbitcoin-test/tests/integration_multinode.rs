@@ -3601,12 +3601,19 @@ async fn setnetworkactive_drops_and_holds_off_peers() {
                     "setnetworkactive {bad}: {r}"
                 );
             }
-            let (n, net) = connections().await;
-            assert_eq!(
-                (n, net["result"]["networkactive"].clone()),
-                (Some(1), json!(true)),
-                "a refused call changed the network: {net}"
-            );
+            // Polled: catch-up's own session to the seeder may close here
+            // and leave a moment with none before the --connect redial.
+            rbitcoin_test::poll_until(
+                Duration::from_secs(5),
+                Duration::from_millis(50),
+                || async {
+                    match connections().await {
+                        (Some(1), net) if net["result"]["networkactive"] == true => Ok(()),
+                        (_, net) => Err(format!("a refused call changed the network: {net}")),
+                    }
+                },
+            )
+            .await;
             let off = jsonrpc(rpc_addr, "setnetworkactive", json!([false])).await;
             assert_eq!(off["result"], false, "{off}");
             let (_, net) = connections().await;
