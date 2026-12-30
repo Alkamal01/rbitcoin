@@ -1398,15 +1398,17 @@ pub fn apply_peer_dead(
     reason: String,
 ) {
     warn!("ibd: peer[{peer}] dead: {reason}");
+    let misbehaved = reason == "peer misbehavior threshold";
+    if !misbehaved {
+        // A slot an off spell reached goes as the sync loop's sweep takes
+        // it, whichever comes first: that is the operator, not the peer.
+        super::dial::drop_slots_while_network_off(st);
+    }
     super::dial::forget_peer(st, peer);
     if let Some(s) = st.slots.iter().find(|s| s.id == peer) {
-        let misbehaved = reason == "peer misbehavior threshold";
-        // An off spell since its dial may be why it ended: that is the
-        // operator, not the peer, so only misbehavior counts against it.
-        let counts = misbehaved || super::dial::network_on_since(st.perms.as_deref(), s.dial_offs);
         if misbehaved {
             note_misbehavior_dead(peer_book, &mut st.addr_cooldown, s.net, Instant::now());
-        } else if counts {
+        } else {
             note_dead_without_block_bytes(
                 peer_book,
                 &mut st.addr_cooldown,
@@ -1415,11 +1417,9 @@ pub fn apply_peer_dead(
                 Instant::now(),
             );
         }
-        if counts {
-            let lat = s.first_data_ms.saturating_sub(s.connected_ms);
-            let cooled = st.addr_cooldown.contains_key(&s.net);
-            peer_book.apply_ibd_dead_speed_addr(s.net, lat, s.rate.bps(), cooled);
-        }
+        let lat = s.first_data_ms.saturating_sub(s.connected_ms);
+        let cooled = st.addr_cooldown.contains_key(&s.net);
+        peer_book.apply_ibd_dead_speed_addr(s.net, lat, s.rate.bps(), cooled);
     }
     let freed = release_peer_block_work(&mut st.slots, &mut st.inflight, &mut st.body, peer);
     st.reopen_for_densify(&freed);
