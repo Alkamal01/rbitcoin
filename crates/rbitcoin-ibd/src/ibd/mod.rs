@@ -817,7 +817,7 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
             }
             waves = 0;
             let until = Instant::now() + delay;
-            self.wait_dark(until).await?;
+            self.wait_dark(until, offs).await?;
         }
         self.slots.sort_by_key(|s| s.id);
         Ok((self.slots, self.cooldown, self.strikes))
@@ -846,11 +846,16 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
         !self.slots.is_empty() || !self.dials.in_flight()
     }
 
-    /// Wait until a carried dial brings a peer or `until`. A tip that is or
-    /// becomes current by then ends the search.
-    async fn wait_dark(&mut self, until: Instant) -> Result<(), NoFirstPeer> {
+    /// Wait until a carried dial brings a peer, `until`, or an off spell
+    /// starts after `offs` was counted: the search starts over once the
+    /// network is back. A tip that is or becomes current by then ends the
+    /// search.
+    async fn wait_dark(&mut self, until: Instant, offs: u64) -> Result<(), NoFirstPeer> {
         let mut judged = None;
-        while self.slots.is_empty() && Instant::now() < until {
+        while self.slots.is_empty()
+            && Instant::now() < until
+            && network_off_spells(self.perms) == offs
+        {
             let tip = self.hub.tip_hash();
             if judged != Some(tip) {
                 judged = Some(tip);

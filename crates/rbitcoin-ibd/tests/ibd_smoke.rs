@@ -624,6 +624,55 @@ async fn ibd_redials_at_once_after_network_off() {
     node.shutdown().await;
 }
 
+/// The first peer search under `Peerless::Redial` waits longer after each
+/// round that reached no one. An off spell during that wait ends it: once
+/// the network is back, the search dials at once.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn ibd_first_search_dials_at_once_after_network_off() {
+    let dir = tmp_dir("network-off-first-search");
+    let node = start_node(&dir).await;
+    // A port nothing listens on yet: each dial is refused at once.
+    let addr = {
+        let l = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        l.local_addr().unwrap()
+    };
+    let mut cfg = IbdConfig::for_test();
+    cfg.target_peers = 1;
+    cfg.initial_dial_waves = 1;
+    cfg.peerless = rbitcoin_ibd::Peerless::Redial {
+        cap: Duration::from_secs(30),
+    };
+    let cancel = Arc::new(AtomicBool::new(false));
+    let peers = [rbitcoin_net::NetAddr::Ip(addr)];
+    let mut sync = Box::pin(rbitcoin_ibd::sync_cancellable(
+        &node,
+        &peers,
+        cfg,
+        Some(Arc::clone(&cancel)),
+    ));
+    // Rounds at 0s, 1s and 3s: by now the search sits in a 4s wait.
+    tokio::select! {
+        r = &mut sync => panic!("catch-up ended while dark: {r:?}"),
+        _ = tokio::time::sleep(Duration::from_millis(3_500)) => {}
+    }
+    let listener = tokio::net::TcpListener::bind(addr).await.unwrap();
+    node.peers.set_network_active(false);
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    node.peers.set_network_active(true);
+    tokio::select! {
+        r = &mut sync => panic!("catch-up ended instead of dialing again: {r:?}"),
+        a = tokio::time::timeout(Duration::from_millis(1_500), listener.accept()) => {
+            a.expect("the search dials at once once the network is back on").unwrap();
+        }
+    }
+    cancel.store(true, Ordering::SeqCst);
+    let stopped = tokio::time::timeout(Duration::from_secs(10), sync)
+        .await
+        .expect("cancel ends catch-up");
+    assert_eq!(stopped.ok(), Some(0));
+    node.shutdown().await;
+}
+
 /// A block can make the tip current after startup chose catch-up and before
 /// catch-up dials. A connected peer still wins over that tip, although a dial
 /// beside it hangs: catch-up takes the peer's longer chain. With no peer
