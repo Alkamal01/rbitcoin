@@ -627,7 +627,8 @@ fn newest_page_gap_obeys_create_cap() {
 }
 
 /// A block touches the script of each output it spends, not the scripts of
-/// that transaction's other outputs.
+/// that transaction's other outputs. A set is built without the cache lock
+/// held, and reads its txs' parent edges a span at a time.
 #[test]
 fn block_touch_skips_unspent_siblings() {
     let (dir, q) = temp_query("touch-siblings");
@@ -656,6 +657,37 @@ fn block_touch_skips_unspent_siblings() {
     }];
     q.commit_class_a_only(&h1, &[cb1, spend]).unwrap();
     q.confirm_block(Height(1), &h1.hash).unwrap();
+    #[cfg(debug_assertions)]
+    let touch = {
+        use std::sync::atomic::Ordering::SeqCst;
+        let cached = q.block_touch(Height(0)).unwrap();
+        let _ = q.sample_reset_block_touch_builds();
+        let _ = q.store().sample_reset_input_edge_spans();
+        let hold = &q.block_touch_build_hold;
+        hold.store(true, SeqCst);
+        let (touch, free, answered) = std::thread::scope(|s| {
+            let build = s.spawn(|| q.block_touch(Height(1)));
+            let entered = hold.wait_until_entered(std::time::Duration::from_secs(10));
+            // A held lock would make the lookup wait for the build: release
+            // the build before any assert.
+            let free = entered && q.block_touch_cache.try_lock().is_ok();
+            let answered = free.then(|| q.block_touch(Height(0)));
+            hold.store(false, SeqCst);
+            assert!(entered, "the build did not reach the hold");
+            (build.join().unwrap(), free, answered)
+        });
+        assert!(free, "the cache lock is free while a block's set is built");
+        let answered = answered.unwrap().unwrap();
+        assert!(std::sync::Arc::ptr_eq(&answered, &cached), "height 0 answers from the cache mid-build");
+        assert_eq!(q.sample_reset_block_touch_builds(), 1, "only height 1 was built");
+        assert_eq!(
+            q.store().sample_reset_input_edge_spans(),
+            1,
+            "the block's two txs read their parent edges in one span"
+        );
+        touch.unwrap()
+    };
+    #[cfg(not(debug_assertions))]
     let touch = q.block_touch(Height(1)).unwrap();
     assert!(touch.touches(&script_hash(&[0x56])), "the spent output");
     assert!(touch.touches(&script_hash(&[0x54])), "a created output");
