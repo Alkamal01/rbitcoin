@@ -399,9 +399,20 @@ impl ChainHub {
         }
     }
 
-    fn stored_hash_at(&self, tip: BlockHash, height: u32, target: u32) -> Option<BlockHash> {
+    /// Whether the header `tip` at `height` builds on `base`. A walk that meets
+    /// the active chain at or above a connected `base` has its answer. `None`
+    /// when the stored ancestry does not reach the height of `base`.
+    fn builds_on(&self, tip: BlockHash, height: u32, base: HeaderPoint) -> Option<bool> {
+        let (base_hash, base_height) = base;
+        let base_connected = self.is_connected(&base_hash);
         let (mut fk, mut rec) = self.query.get_header_by_hash(tip.as_byte_array()).ok()??;
-        for _ in target..height {
+        for _ in base_height..height {
+            if base_connected && self.is_connected(&BlockHash::from_byte_array(rec.hash)) {
+                return Some(true);
+            }
+            #[cfg(debug_assertions)]
+            self.stored_height_walk_steps
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             if rec.prev_fk.is_null() {
                 return None;
             }
@@ -411,7 +422,7 @@ impl ChainHub {
             fk = rec.prev_fk;
             rec = self.query.get_header(fk).ok()?;
         }
-        Some(BlockHash::from_byte_array(rec.hash))
+        Some(rec.hash == base_hash.to_byte_array())
     }
 
     fn check_ibd_header_proof(
@@ -475,9 +486,9 @@ impl ChainHub {
             if invalid_height <= stored_height {
                 continue;
             }
-            match self.stored_hash_at(hash, invalid_height, stored_height) {
-                Some(ancestor) if ancestor != stored => {}
-                Some(_) => safe_until = safe_until.min(invalid_height.saturating_sub(1)),
+            match self.builds_on(hash, invalid_height, (stored, stored_height)) {
+                Some(false) => {}
+                Some(true) => safe_until = safe_until.min(invalid_height.saturating_sub(1)),
                 None => safe_until = safe_until.min(stored_height),
             }
         }
