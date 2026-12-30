@@ -3614,8 +3614,24 @@ impl PeerHub {
     /// own dials. Only an address already in the book is touched. As in Core
     /// (`fCountFailure`), an unreachable address counts only while another
     /// outbound session is up: otherwise this node may be the one offline.
-    pub(crate) fn note_dial_result(&self, addr: crate::NetAddr, failed: Option<&NetError>) {
-        if matches!(failed, Some(NetError::Protocol("banned" | "discouraged"))) {
+    /// A failure is not counted either when an off spell may have caused
+    /// it: the network is off, the dial was refused for that, or a spell
+    /// started after `offs` was counted at the dial's start.
+    pub(crate) fn note_dial_result(
+        &self,
+        addr: crate::NetAddr,
+        failed: Option<&NetError>,
+        offs: u64,
+    ) {
+        if matches!(
+            failed,
+            Some(NetError::Protocol(
+                "banned" | "discouraged" | crate::NETWORK_NOT_ACTIVE
+            ))
+        ) {
+            return;
+        }
+        if failed.is_some() && (self.network_off_spells() != offs || !self.network_active()) {
             return;
         }
         let v1_only = failed.is_some_and(NetError::peer_lacks_v2);
@@ -5555,8 +5571,8 @@ impl PeerHub {
 
     /// Queue one `typ` dial of `addr`.
     ///
-    /// False when that target is already live, already in flight, or the
-    /// dialer is gone. [`Self::claim_dial`] is the only gate, so a second
+    /// False when the network is off, that target is already live or
+    /// already in flight, or the dialer is gone. [`Self::claim_dial`] is the only gate, so a second
     /// call does not stack a connect.
     #[doc(hidden)]
     pub fn dial_once(&self, addr: crate::NetAddr, typ: PeerConnType) -> bool {

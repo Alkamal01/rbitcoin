@@ -444,6 +444,7 @@ impl P2PNode {
         if let Err(msg) = self.peers.trust_allows_net(peer) {
             return Err(NetError::Consensus(msg));
         }
+        let offs = self.peers.network_off_spells();
         // This dial skips the queue, so it checks the flag itself.
         if !self.peers.network_active() {
             return Err(NetError::Protocol(crate::NETWORK_NOT_ACTIVE));
@@ -462,7 +463,8 @@ impl P2PNode {
             self.dialer.clone(),
         )
         .await;
-        self.peers.note_dial_result(peer, prepared.as_ref().err());
+        self.peers
+            .note_dial_result(peer, prepared.as_ref().err(), offs);
         let prepared = prepared?;
         let handle = tokio::spawn(async move {
             let _ = run_prepared_outbound(prepared).await;
@@ -1088,12 +1090,15 @@ pub async fn run_outbound_session(
     typ: PeerConnType,
     dialer: crate::socks::Dialer,
 ) -> Result<(), NetError> {
+    // The queue checked the flag before this: a spell since then moves the
+    // count or is refused as network off.
+    let offs = peers.network_off_spells();
     if typ == PeerConnType::Feeler {
         let DialTarget::Socket(addr) = peer else {
             return Err(NetError::Encode("feeler requires ip:port target".into()));
         };
         let out = feeler_dial(addr, magic, &hub, &peers, &user_agent, &dialer).await;
-        peers.note_dial_result(crate::NetAddr::from_socket(addr), out.as_ref().err());
+        peers.note_dial_result(crate::NetAddr::from_socket(addr), out.as_ref().err(), offs);
         return out;
     }
     let peer_net = peer.net_addr();
@@ -1110,7 +1115,7 @@ pub async fn run_outbound_session(
         dialer,
     )
     .await;
-    peers.note_dial_result(peer_net, prepared.as_ref().err());
+    peers.note_dial_result(peer_net, prepared.as_ref().err(), offs);
     run_prepared_outbound(prepared?).await
 }
 

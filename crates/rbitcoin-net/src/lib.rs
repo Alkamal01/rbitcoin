@@ -193,4 +193,4 @@ pub const DEFAULT_IBD_TARGET_PEERS: u32 = 16;
 
 /// `NetError::Protocol` text for a session or dial refused while
 /// `setnetworkactive false` holds.
-pub const NETWORK_NOT_ACTIVE: &str = "network not active";
+pub(crate) const NETWORK_NOT_ACTIVE: &str = "network not active";
