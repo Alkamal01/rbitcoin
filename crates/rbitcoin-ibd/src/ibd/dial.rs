@@ -819,6 +819,11 @@ pub fn network_off(perms: Option<&rbitcoin_net::peers::PeerHub>) -> bool {
     perms.is_some_and(|p| !p.network_active())
 }
 
+/// [`rbitcoin_net::peers::PeerHub::network_off_spells`]. No hub wired: 0.
+pub fn network_off_spells(perms: Option<&rbitcoin_net::peers::PeerHub>) -> u64 {
+    perms.map_or(0, |p| p.network_off_spells())
+}
+
 /// Drop every slot while the network is off. `set_network_active` stops
 /// PeerHub sessions; IBD slots live outside the hub, so the sync loop
 /// sweeps them with this beside [`drop_banned_slots`].

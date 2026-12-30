@@ -73,7 +73,7 @@ use dial::{
     admit_cooldown_fallback, alive_dial_addrs, apply_dial_result, dial_blocked_addrs,
     dial_result_banned, disconnect_relative_slow_block_peers, disconnect_stalled_block_peers,
     drop_banned_slots, drop_dead_slots, drop_slots_while_network_off, expire_addr_cooldown,
-    network_off, redial_want, release_peer_block_work,
+    network_off, network_off_spells, redial_want, release_peer_block_work,
 };
 pub use events::drain_ready_peer_and_body_events;
 #[cfg(debug_assertions)]
@@ -747,12 +747,16 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
         let mut tried = HashSet::new();
         let mut waves = 0usize;
         let mut dark = 0u32;
+        let mut offs = network_off_spells(self.perms);
         while self.slots.is_empty() {
             if (self.cancelled)() {
                 return Err(NoFirstPeer::Cancelled);
             }
-            if self.wait_network_on().await? {
+            let waited = self.wait_network_on().await?;
+            let now = network_off_spells(self.perms);
+            if waited || now != offs {
                 // Nothing was dialed while off: search from the start.
+                offs = now;
                 tried.clear();
                 waves = 0;
                 dark = 0;
@@ -781,9 +785,6 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
                 );
                 continue;
             }
-            if network_off(self.perms) {
-                continue;
-            }
             if cfg.peerless == Peerless::GiveUp {
                 if wave.is_empty() && self.dials.i2p_full() {
                     // The book may hold untried I2P rows this wave left out.
@@ -792,8 +793,8 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
                     continue;
                 }
                 self.gather(Self::found_or_all_ended).await?;
-                // The network may have gone off during that wait.
-                if self.slots.is_empty() && !network_off(self.perms) {
+                // An off spell during that wait is not a dark network.
+                if self.slots.is_empty() && network_off_spells(self.perms) == offs {
                     return Err(NoFirstPeer::GaveUp);
                 }
                 continue;
@@ -1118,6 +1119,9 @@ pub async fn ibd_outcome_cancellable(
     // Background redial — never .await dial on the IBD event loop (that stalled tip).
     let mut last_redial = Instant::now() - Duration::from_secs(15);
     let mut dark_redial_empty: u32 = 0;
+    // Off spells counted at the last redial decision taken with the network
+    // on. The no-peer exit waits until that decision has seen every spell.
+    let mut offs_at_redial = network_off_spells(perms.as_deref());
     // The last redial with no live peer found nothing to dial.
     let mut book_spent = false;
 
@@ -1546,9 +1550,14 @@ pub async fn ibd_outcome_cancellable(
             } else {
                 Duration::from_secs(15)
             };
+            let offs = network_off_spells(st.perms.as_deref());
+            let net_on = !network_off(st.perms.as_deref());
+            if net_on {
+                offs_at_redial = offs;
+            }
             if dials.can_start_wave()
                 && alive_n < target
-                && !network_off(st.perms.as_deref())
+                && net_on
                 && may_spawn_redial(alive_n, dark_redial_empty, cfg.peerless)
                 && !peer_sess.book().is_empty()
                 && last_redial.elapsed() >= redial_interval
@@ -1709,8 +1718,11 @@ pub async fn ibd_outcome_cancellable(
                 }
             }
             // All peers dead — never treat mid-chain peer death as catch-up complete.
-            // With the network off nothing is dialed, so wait for it instead.
-            if st.slots.iter().all(|s| !s.alive) && !network_off(st.perms.as_deref()) {
+            // While the network is off, or after an off spell until the next
+            // redial decision, nothing was dialed: wait instead.
+            if st.slots.iter().all(|s| !s.alive)
+                && network_off_spells(st.perms.as_deref()) == offs_at_redial
+            {
                 let tip_h = hub.tip_height().unwrap_or(0);
                 match all_peers_dead_action(st, tip_h, dials.in_flight(), cfg.peerless) {
                     AllPeersDead::CatchupComplete => {

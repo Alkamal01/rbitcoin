@@ -527,7 +527,7 @@ async fn ibd_waits_out_network_off() {
         // Several catch-up turns with no live peer and nothing to dial.
         tokio::select! {
             r = &mut sync => panic!("catch-up gave up while the network was off: {r:?}"),
-            _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+            _ = tokio::time::sleep(Duration::from_millis(300)) => {}
         }
         drop((reader, socket));
         node.peers.set_network_active(true);

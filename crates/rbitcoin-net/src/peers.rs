@@ -2632,6 +2632,8 @@ pub struct PeerHub {
     inbound_open: tokio::sync::watch::Sender<bool>,
     /// Core `fNetworkActive`, cleared by `setnetworkactive false`.
     network_active: tokio::sync::watch::Sender<bool>,
+    /// Times `network_active` went from on to off.
+    network_off_spells: AtomicU64,
     #[cfg(debug_assertions)]
     pub(crate) inbound_policy_entries: AtomicUsize,
     /// Misbehavior keys → unix second the refusal ends. In memory only.
@@ -2982,6 +2984,7 @@ impl PeerHub {
             net_perms: Mutex::new(crate::net_permissions::NetPermTable::default()),
             inbound_open: tokio::sync::watch::channel(true).0,
             network_active: tokio::sync::watch::channel(true).0,
+            network_off_spells: AtomicU64::new(0),
             #[cfg(debug_assertions)]
             inbound_policy_entries: AtomicUsize::new(0),
             discouraged_addrs: Mutex::new(HashMap::new()),
@@ -3113,6 +3116,12 @@ impl PeerHub {
         *self.network_active.borrow()
     }
 
+    /// How many times the network has gone off, so a caller can tell an
+    /// off spell happened between two looks even if it is on again.
+    pub fn network_off_spells(&self) -> u64 {
+        self.network_off_spells.load(Ordering::SeqCst)
+    }
+
     /// Core `CConnman::SetNetworkActive`. Off stops every session, and no
     /// session is dialed, accepted or published until it is on again: the
     /// flag is set before the sweep, and [`Self::register_handshaken_net`]
@@ -3120,9 +3129,13 @@ impl PeerHub {
     /// either is refused there or is in the table the sweep stops.
     pub fn set_network_active(&self, active: bool) {
         rbitcoin_log::info!("SetNetworkActive: {active}");
-        let changed = self
-            .network_active
-            .send_if_modified(|on| std::mem::replace(on, active) != active);
+        let changed = self.network_active.send_if_modified(|on| {
+            let changed = std::mem::replace(on, active) != active;
+            if changed && !active {
+                self.network_off_spells.fetch_add(1, Ordering::SeqCst);
+            }
+            changed
+        });
         if changed && !active {
             for p in self.live_peers() {
                 // Set true again meanwhile: leave the rest connected.
