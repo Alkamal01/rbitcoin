@@ -478,8 +478,8 @@ async fn ibd_waits_out_network_off() {
         Some(Arc::clone(&cancel)),
     ));
 
-    // Off once while the first peer search runs, then again once the sync
-    // loop has asked the peer for headers.
+    // Off once right after the first peer connects, then again once the
+    // sync loop has asked it for headers. Either way catch-up waits.
     for main_loop in [false, true] {
         let (stream, from) = tokio::select! {
             r = &mut sync => panic!("catch-up ended instead of dialing: {r:?}"),

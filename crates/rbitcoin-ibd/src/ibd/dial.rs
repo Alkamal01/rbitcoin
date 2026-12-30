@@ -325,6 +325,7 @@ impl Dials {
     /// rule. Otherwise the wave is ranked book picks, at most one per
     /// netgroup, never in the group of an `occupied` (live) addr.
     /// `represented` carries the live full-relay/manual destination identities.
+    /// Empty while the network is off.
     pub fn start_wave(
         &mut self,
         book: &AddrMan,
@@ -400,8 +401,9 @@ impl Dials {
         let to = env.dialer.connect_timeout(addr, env.connect_timeout);
         let (magic, local_addr) = (env.magic, env.local_addr);
         let (sinks, dialer, perms) = (env.sinks.clone(), env.dialer.clone(), env.perms.clone());
-        // The off sweep stops a dial mid-handshake with an ordinary
-        // disconnect, so the error alone cannot tell: count the spells.
+        // An off spell can end a dial with an ordinary error (the sweep
+        // stops an I2P dial's hub row as a plain disconnect), so the error
+        // alone cannot tell: compare the spell count.
         let hub = perms.clone();
         let task = self.tasks.spawn(async move {
             let fut = spawn_peer(

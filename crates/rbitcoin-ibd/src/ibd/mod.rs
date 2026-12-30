@@ -886,7 +886,7 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
     /// Take dials as they end until `done`.
     async fn gather(&mut self, mut done: impl FnMut(&mut Self) -> bool) -> Result<(), NoFirstPeer> {
         loop {
-            self.drop_banned();
+            self.drop_unusable();
             if (self.cancelled)() {
                 return Err(NoFirstPeer::Cancelled);
             }
@@ -901,7 +901,7 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
     /// dial itself. Drop that slot here, so a wave whose only success is
     /// banned dials the next wave instead of starting IBD with no peers.
     /// A slot that finished while the network went off is dropped too.
-    fn drop_banned(&mut self) {
+    fn drop_unusable(&mut self) {
         let perms = self.perms;
         self.slots.retain(|s| {
             let banned = dial::dial_result_banned(perms, s.net);
@@ -927,14 +927,15 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
             Instant::now(),
         );
         self.slots.extend(ended.slots);
-        self.drop_banned();
+        self.drop_unusable();
     }
 }
 
 /// Note the dials that ended in the book and give each new peer a slot.
 /// Returns how many took one. A peer whose address connected on another path,
-/// is cooling, or was banned while its dial was in flight is dropped here: an
-/// installed slot takes header and block work at once.
+/// is cooling, or was banned while its dial was in flight is dropped here, as
+/// is any peer while the network is off: an installed slot takes header and
+/// block work at once.
 fn take_dialed(
     st: &mut IbdWorkState,
     dials: &mut dial::Dials,
