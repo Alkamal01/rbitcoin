@@ -819,6 +819,10 @@ pub struct Query {
     /// Test hook: IBD tip flush threads wait before writing while this is set.
     #[cfg(all(debug_assertions, feature = "testutil"))]
     pub tip_flush_hold: Arc<rbitcoin_store::TipFlushHold>,
+    /// Test hook: a [`Self::block_touch`] build waits as it starts while this
+    /// is set, so a test can look at the touch cache mid-build.
+    #[cfg(all(debug_assertions, feature = "testutil"))]
+    pub block_touch_build_hold: Arc<rbitcoin_store::TipFlushHold>,
     /// Test hook: the next IBD tip flush thread fails to start.
     #[cfg(all(debug_assertions, feature = "testutil"))]
     pub tip_flush_spawn_fail: std::sync::atomic::AtomicBool,
@@ -1303,6 +1307,8 @@ impl Query {
             tip_flush_worker: connect::TipFlushWorker::default(),
             #[cfg(all(debug_assertions, feature = "testutil"))]
             tip_flush_hold: Arc::new(rbitcoin_store::TipFlushHold::new(false)),
+            #[cfg(all(debug_assertions, feature = "testutil"))]
+            block_touch_build_hold: Arc::new(rbitcoin_store::TipFlushHold::new(false)),
             #[cfg(all(debug_assertions, feature = "testutil"))]
             tip_flush_spawn_fail: std::sync::atomic::AtomicBool::new(false),
             #[cfg(debug_assertions)]
