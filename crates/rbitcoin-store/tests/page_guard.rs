@@ -581,13 +581,20 @@ fn release_check_sector_rule_and_clear_forgets_armed() {
 #[cfg(debug_assertions)]
 #[test]
 fn dir_sync_failure_on_clear_sh_clear_rel_and_restore_latches_files() {
+    use rbitcoin_store::io_handle::{
+        arm_fail_dir_sync_after, arm_fail_dir_sync_on_thread, FaultGuard,
+    };
+
     // 1. clear_sh_marks dir sync failure latches; retry does not release.
     let dir = TempDir::labeled("page-guard-sh-retry").unwrap();
     let (file, _path) = committed_body(&dir);
     arm_page0(&dir, "guard/sh-ovf");
     let guard = dir.path().join("guard");
-    rbitcoin_store::page_guard::fail_next_mark_dir_sync(&guard);
-    assert!(clear_sh_marks(dir.path()).is_err());
+    {
+        let _g = FaultGuard::thread();
+        arm_fail_dir_sync_on_thread(1);
+        assert!(clear_sh_marks(dir.path()).is_err());
+    }
     assert!(!guard.join("sh-ovf").exists());
     assert!(file.write_at(PAGE as u64 + 256, &[0x44; 16]).is_err());
     clear_sh_marks(dir.path()).unwrap();
@@ -615,9 +622,12 @@ fn dir_sync_failure_on_clear_sh_clear_rel_and_restore_latches_files() {
     let (file, path) = committed_body(&dir);
     let mark = dir.path().join("guard/mark");
     arm_page0(&dir, "guard/mark");
-    rbitcoin_store::page_guard::fail_next_mark_dir_sync(&dir.path().join("guard"));
     let files = [(&file.read_file, path.as_path())];
-    assert!(clear_page_guard_rel(&mark, dir.path(), &files).is_err());
+    {
+        let _g = FaultGuard::thread();
+        arm_fail_dir_sync_on_thread(1);
+        assert!(clear_page_guard_rel(&mark, dir.path(), &files).is_err());
+    }
     assert!(!mark.exists());
     assert!(file.write_at(PAGE as u64 + 256, &[0x44; 16]).is_err());
     clear_page_guard_rel(&mark, dir.path(), &files).unwrap();
@@ -629,8 +639,11 @@ fn dir_sync_failure_on_clear_sh_clear_rel_and_restore_latches_files() {
     write_bytes(&live, 0, &fill(0x11));
     let mark = dir.path().join("guard/live");
     arm_page_guard_group(&mark, &[("live", 0, fill(0x22).as_slice())]).unwrap();
-    rbitcoin_store::page_guard::fail_next_mark_dir_sync(&dir.path().join("guard"));
-    assert!(restore_page_guard_group(&mark, dir.path()).is_err());
+    {
+        let _g = FaultGuard::thread();
+        arm_fail_dir_sync_after(1, 1);
+        assert!(restore_page_guard_group(&mark, dir.path()).is_err());
+    }
     assert!(!mark.exists());
     assert!(rbitcoin_store::page_guard::check_armed_write(&live, PAGE as u64, 256, 512).is_err());
     assert!(!restore_page_guard_group(&mark, dir.path()).unwrap());
@@ -645,6 +658,10 @@ fn dir_sync_failure_on_clear_sh_clear_rel_and_restore_latches_files() {
 #[cfg(debug_assertions)]
 #[test]
 fn dir_sync_failure_on_clear_rewrite_and_arm_latch_and_register() {
+    use rbitcoin_store::io_handle::{
+        arm_fail_dir_sync_after, arm_fail_dir_sync_on_thread, FaultGuard,
+    };
+
     let committed = 2 * PAGE as u64;
 
     // 1. Single-file clear unlink sync failure latches (append stays allowed, new arm refused).
@@ -658,9 +675,12 @@ fn dir_sync_failure_on_clear_rewrite_and_arm_latch_and_register() {
         |off: u64| rbitcoin_store::page_guard::check_armed_write(&live, committed, off, 512);
     check(256).unwrap();
     assert!(check(PAGE as u64 + 256).is_err());
-    rbitcoin_store::page_guard::fail_next_mark_dir_sync(&dir.path().join("guard"));
     let file = open_rw(&live);
-    assert!(clear_page_guard(Armed::left_at(&mark), &file, &live).is_err());
+    {
+        let _g = FaultGuard::thread();
+        arm_fail_dir_sync_on_thread(1);
+        assert!(clear_page_guard(Armed::left_at(&mark), &file, &live).is_err());
+    }
     assert!(!mark.exists());
     assert!(check(256).is_err() && check(PAGE as u64 + 256).is_err());
     check(committed).expect("append stays allowed");
@@ -689,9 +709,12 @@ fn dir_sync_failure_on_clear_rewrite_and_arm_latch_and_register() {
     )
     .unwrap();
     let check = |p: &Path| rbitcoin_store::page_guard::check_armed_write(p, committed, 256, 512);
-    rbitcoin_store::page_guard::fail_next_mark_dir_sync(&dir.path().join("guard"));
     let file = open_rw(&a);
-    assert!(clear_page_guard(Armed::left_at(&mark), &file, &a).is_err());
+    {
+        let _g = FaultGuard::thread();
+        arm_fail_dir_sync_on_thread(1);
+        assert!(clear_page_guard(Armed::left_at(&mark), &file, &a).is_err());
+    }
     assert!(mark.exists());
     assert!(check(&a).is_err());
     check(&b).expect("b is still armed");
@@ -715,9 +738,12 @@ fn dir_sync_failure_on_clear_rewrite_and_arm_latch_and_register() {
     let check = |off: u64| rbitcoin_store::page_guard::check_armed_write(&live, committed, off, 8);
     check(0).unwrap();
     assert!(check(PAGE as u64).is_err());
-    rbitcoin_store::page_guard::fail_next_mark_dir_sync(&dir.path().join("guard"));
     let file = open_rw(&live);
-    assert!(clear_page_guard_rel(&mark, dir.path(), &[(&file, live.as_path())]).is_err());
+    {
+        let _g = FaultGuard::thread();
+        arm_fail_dir_sync_on_thread(1);
+        assert!(clear_page_guard_rel(&mark, dir.path(), &[(&file, live.as_path())]).is_err());
+    }
     assert!(mark.exists());
     assert_latched(check(0), "retain p0");
     assert!(check(PAGE as u64).is_err());
@@ -733,8 +759,11 @@ fn dir_sync_failure_on_clear_rewrite_and_arm_latch_and_register() {
     write_bytes(&live, 0, &fill(0x11));
     write_bytes(&live, PAGE as u64, &fill(0x12));
     let mark = dir.path().join("guard/live");
-    rbitcoin_store::page_guard::fail_next_arm_dir_sync(&dir.path().join("guard"));
-    assert!(arm_page_guard_group(&mark, &[("live", 0, fill(0x11).as_slice())]).is_err());
+    {
+        let _g = FaultGuard::thread();
+        arm_fail_dir_sync_after(1, 1);
+        assert!(arm_page_guard_group(&mark, &[("live", 0, fill(0x11).as_slice())]).is_err());
+    }
     assert!(mark.is_file());
     rbitcoin_store::page_guard::check_armed_write(&live, committed, 256, 512).unwrap();
     assert!(rbitcoin_store::page_guard::check_armed_write(

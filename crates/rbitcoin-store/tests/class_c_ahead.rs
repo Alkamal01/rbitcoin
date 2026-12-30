@@ -753,8 +753,12 @@ fn fd_truncate_refuses_under_armed_mark_and_failed_dir_sync() {
 
     let d2 = rbitcoin_store::testutil::TempDir::labeled("c-fd-dirsync").unwrap();
     let t = fd_only_confirmed(&d2.path, 5000);
-    rbitcoin_store::page_guard::fail_next_mark_dir_sync(&d2.path.join("guard"));
-    assert!(t.set(&write, Height(10), Fk(7)).is_err() && !class_c_mark(&d2.path).exists());
+    {
+        let _g = rbitcoin_store::io_handle::FaultGuard::thread();
+        rbitcoin_store::io_handle::arm_fail_dir_sync_after(2, 1);
+        assert!(t.set(&write, Height(10), Fk(7)).is_err() && !class_c_mark(&d2.path).exists());
+    }
+    assert!(rbitcoin_store::page_guard::refuse_if_latched(t.arr.file.path()).is_err());
     assert!(matches!(
         t.disconnect_tip(&write, Height(4999)),
         Err(rbitcoin_store::error::StoreError::NeedsReopen(_))

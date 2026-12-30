@@ -16,7 +16,7 @@ use rbitcoin_primitives::{schema_file_openable, SCHEMA_VERSION, STORE_MAGIC};
 use crate::error::StoreError;
 use crate::file::{
     fsync_dir_proved, fsync_parent_dir, handle_pwrite_all, write_file_synced_tmp_rename,
-    BatchSynced, DirSynced, Synced, TableFile, WriteBatch,
+    BatchSynced, Synced, TableFile, WriteBatch,
 };
 use crate::step_proof::{MarkCleared, MarkDropped};
 
@@ -122,7 +122,9 @@ fn sync_mark_dir_then_release(
     parent: &Path,
     released: &[PathBuf],
 ) -> Result<MarkDropped, StoreError> {
-    let synced = sync_mark_dir(parent).map(MarkDropped::dir_synced);
+    let synced = fsync_dir_proved(parent)
+        .map_err(|e| StoreError::io(parent, e))
+        .map(MarkDropped::dir_synced);
     if synced.is_ok() {
         for path in released {
             forget_armed(path);
@@ -241,7 +243,8 @@ pub fn arm_page_guard_group(
     // directory sync. A failed sync then leaves the check matching the mark.
     write_file_synced_tmp_rename(path, &buf)?;
     remember_group(path, pages, &leftover);
-    sync_arm_dir(mark_parent(path)?)?;
+    let parent = mark_parent(path)?;
+    fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e))?;
     Ok(Armed {
         mark: path.to_path_buf(),
     })
@@ -444,7 +447,8 @@ pub(crate) fn arm_store_flag(
     let path = dir.join(mark);
     ensure_mark_parent(&path)?;
     crate::file::write_file_synced_tmp_rename(&path, &[])?;
-    sync_arm_dir(mark_parent(&path)?)?;
+    let parent = mark_parent(&path)?;
+    fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e))?;
     Ok(())
 }
 
@@ -728,70 +732,6 @@ fn remove_mark(path: &Path, released: &[PathBuf]) -> Result<MarkDropped, StoreEr
         Err(e) => return Err(StoreError::io(path, e)),
     }
     sync_mark_dir_then_release(parent, released)
-}
-
-/// Sync the guard directory after a mark was unlinked or renamed over.
-fn sync_mark_dir(parent: &Path) -> Result<DirSynced, StoreError> {
-    #[cfg(debug_assertions)]
-    if take_fail_dir_sync(&FAIL_MARK_DIR_SYNC, parent) {
-        return Err(injected_dir_sync_failure(parent));
-    }
-    fsync_dir_proved(parent).map_err(|e| StoreError::io(parent, e))
-}
-
-/// Sync the guard directory after an arm renamed its mark into place.
-fn sync_arm_dir(parent: &Path) -> Result<(), StoreError> {
-    #[cfg(debug_assertions)]
-    if take_fail_dir_sync(&FAIL_ARM_DIR_SYNC, parent) {
-        return Err(injected_dir_sync_failure(parent));
-    }
-    fsync_parent_dir(parent).map_err(|e| StoreError::io(parent, e))
-}
-
-#[cfg(debug_assertions)]
-fn injected_dir_sync_failure(parent: &Path) -> StoreError {
-    StoreError::io(
-        parent,
-        std::io::Error::other("injected guard directory sync failure"),
-    )
-}
-
-#[cfg(debug_assertions)]
-static FAIL_MARK_DIR_SYNC: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-
-#[cfg(debug_assertions)]
-static FAIL_ARM_DIR_SYNC: Mutex<Vec<PathBuf>> = Mutex::new(Vec::new());
-
-/// The next arm in guard directory `dir` renames its mark into place and
-/// then fails its directory sync.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn fail_next_arm_dir_sync(dir: &Path) {
-    FAIL_ARM_DIR_SYNC
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(dir.to_path_buf());
-}
-
-/// The next mark removal or rewrite in guard directory `dir` unlinks or
-/// renames the mark and then fails its directory sync.
-#[cfg(debug_assertions)]
-#[doc(hidden)]
-pub fn fail_next_mark_dir_sync(dir: &Path) {
-    FAIL_MARK_DIR_SYNC
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push(dir.to_path_buf());
-}
-
-#[cfg(debug_assertions)]
-fn take_fail_dir_sync(list: &Mutex<Vec<PathBuf>>, dir: &Path) -> bool {
-    let mut armed = list.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(i) = armed.iter().position(|p| p == dir) else {
-        return false;
-    };
-    armed.remove(i);
-    true
 }
 
 /// One file's part of [`commit_appends`].
