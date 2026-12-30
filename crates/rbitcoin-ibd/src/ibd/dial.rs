@@ -337,6 +337,9 @@ impl Dials {
         let started = Instant::now();
         self.settles_at = self.tasks.is_empty().then_some(started);
         self.wave.clear();
+        // Counted before the network check: a spell that starts after it
+        // moves the count every dial of this wave compares against.
+        let offs = network_off_spells(self.env.perms.as_deref());
         if count == 0 || book.is_empty() || network_off(self.env.perms.as_deref()) {
             return Vec::new();
         }
@@ -369,7 +372,7 @@ impl Dials {
         };
         for &addr in &candidates {
             if already.insert(addr) {
-                self.spawn(addr, tip_h);
+                self.spawn(addr, tip_h, offs);
             }
         }
         if !candidates.is_empty() {
@@ -388,7 +391,7 @@ impl Dials {
             .unwrap_or(env.connect_timeout)
     }
 
-    fn spawn(&mut self, addr: NetAddr, tip_h: Option<u32>) {
+    fn spawn(&mut self, addr: NetAddr, tip_h: Option<u32>, offs: u64) {
         let env = &self.env;
         let id = next_peer_id();
         let conn_type = ibd_conn_type(&env.connect, addr);
@@ -400,7 +403,6 @@ impl Dials {
         // The off sweep stops a dial mid-handshake with an ordinary
         // disconnect, so the error alone cannot tell: count the spells.
         let hub = perms.clone();
-        let offs = network_off_spells(hub.as_deref());
         let task = self.tasks.spawn(async move {
             let fut = spawn_peer(
                 id, addr, magic, local_addr, tip_h, sinks, dialer, perms, conn_type,
@@ -410,7 +412,7 @@ impl Dials {
                 Ok(Err(e)) => (classify_dial_err(&e), e.to_string()),
                 Err(_) => (DialFailKind::Network, format!("connect timeout ({to:?})")),
             };
-            let kind = if network_off_spells(hub.as_deref()) == offs {
+            let kind = if network_on_since(hub.as_deref(), offs) {
                 kind
             } else {
                 DialFailKind::NetworkOff
