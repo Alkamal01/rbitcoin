@@ -1120,8 +1120,9 @@ pub async fn ibd_outcome_cancellable(
     let mut last_redial = Instant::now() - Duration::from_secs(15);
     let mut dark_redial_empty: u32 = 0;
     // Off spells counted at the last redial decision taken with the network
-    // on. The no-peer exit waits until that decision has seen every spell.
-    let mut offs_at_redial = network_off_spells(perms.as_deref());
+    // on. The no-peer exit waits until that decision has seen every spell,
+    // and until there is one: a spell may start before the first turn.
+    let mut offs_at_redial: Option<u64> = None;
     // The last redial with no live peer found nothing to dial.
     let mut book_spent = false;
 
@@ -1553,7 +1554,7 @@ pub async fn ibd_outcome_cancellable(
             let offs = network_off_spells(st.perms.as_deref());
             let net_on = !network_off(st.perms.as_deref());
             if net_on {
-                offs_at_redial = offs;
+                offs_at_redial = Some(offs);
             }
             if dials.can_start_wave()
                 && alive_n < target
@@ -1721,7 +1722,7 @@ pub async fn ibd_outcome_cancellable(
             // While the network is off, or after an off spell until the next
             // redial decision, nothing was dialed: wait instead.
             if st.slots.iter().all(|s| !s.alive)
-                && network_off_spells(st.perms.as_deref()) == offs_at_redial
+                && offs_at_redial == Some(network_off_spells(st.perms.as_deref()))
             {
                 let tip_h = hub.tip_height().unwrap_or(0);
                 match all_peers_dead_action(st, tip_h, dials.in_flight(), cfg.peerless) {
