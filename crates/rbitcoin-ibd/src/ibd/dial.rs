@@ -824,6 +824,14 @@ pub fn network_off_spells(perms: Option<&rbitcoin_net::peers::PeerHub>) -> u64 {
     perms.map_or(0, |p| p.network_off_spells())
 }
 
+/// The network stayed on since `offs` was counted and is on now. Count
+/// `offs` before looking at the network, so a spell that starts between
+/// the two is never in it. Catch-up treats an empty result as a dark
+/// network only when this holds for the attempt that produced it.
+pub fn network_on_since(perms: Option<&rbitcoin_net::peers::PeerHub>, offs: u64) -> bool {
+    network_off_spells(perms) == offs && !network_off(perms)
+}
+
 /// Drop every slot while the network is off. `set_network_active` stops
 /// PeerHub sessions; IBD slots live outside the hub, so the sync loop
 /// sweeps them with this beside [`drop_banned_slots`].

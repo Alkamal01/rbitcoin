@@ -73,7 +73,7 @@ use dial::{
     admit_cooldown_fallback, alive_dial_addrs, apply_dial_result, dial_blocked_addrs,
     dial_result_banned, disconnect_relative_slow_block_peers, disconnect_stalled_block_peers,
     drop_banned_slots, drop_dead_slots, drop_slots_while_network_off, expire_addr_cooldown,
-    network_off, network_off_spells, redial_want, release_peer_block_work,
+    network_off, network_off_spells, network_on_since, redial_want, release_peer_block_work,
 };
 pub use events::drain_ready_peer_and_body_events;
 #[cfg(debug_assertions)]
@@ -752,8 +752,10 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
             if (self.cancelled)() {
                 return Err(NoFirstPeer::Cancelled);
             }
-            let waited = self.wait_network_on().await?;
+            // Count before the wait: a spell that starts after it returns
+            // must not land in `offs`.
             let now = network_off_spells(self.perms);
+            let waited = self.wait_network_on().await?;
             if waited || now != offs {
                 // Nothing was dialed while off: search from the start.
                 offs = now;
@@ -794,9 +796,14 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
                 }
                 self.gather(Self::found_or_all_ended).await?;
                 // An off spell during that wait is not a dark network.
-                if self.slots.is_empty() && network_off_spells(self.perms) == offs {
+                if self.slots.is_empty() && network_on_since(self.perms, offs) {
                     return Err(NoFirstPeer::GaveUp);
                 }
+                continue;
+            }
+            if !network_on_since(self.perms, offs) {
+                // An off spell emptied this round: wait for the network, not
+                // a dark delay.
                 continue;
             }
             dark = dark.saturating_add(1);
@@ -1123,6 +1130,10 @@ pub async fn ibd_outcome_cancellable(
     // on. The no-peer exit waits until that decision has seen every spell,
     // and until there is one: a spell may start before the first turn.
     let mut offs_at_redial: Option<u64> = None;
+    // Off spells counted when the last redial wave started. `None` until
+    // this loop starts one: a wave carried from the first peer search is
+    // not counted dark.
+    let mut wave_offs: Option<u64> = None;
     // The last redial with no live peer found nothing to dial.
     let mut book_spent = false;
 
@@ -1523,7 +1534,11 @@ pub async fn ibd_outcome_cancellable(
             let settled = dials.settle();
             if added > 0 || settled {
                 let alive_now = st.slots.iter().filter(|s| s.alive).count();
-                dark_redial_empty = dark_empty_after(dark_redial_empty, added, alive_now > 0);
+                // A wave an off spell cut short is not a dark round.
+                if added > 0 || wave_offs.is_some_and(|o| network_on_since(st.perms.as_deref(), o))
+                {
+                    dark_redial_empty = dark_empty_after(dark_redial_empty, added, alive_now > 0);
+                }
                 if added > 0 {
                     book_spent = false;
                     info!("ibd: redial added {added} peer(s); live={alive_now}");
@@ -1546,16 +1561,21 @@ pub async fn ibd_outcome_cancellable(
             let st = &mut *st_guard;
             let alive_n = st.slots.iter().filter(|s| s.alive).count();
             let target = cfg.target_peers.max(1);
+            let offs = network_off_spells(st.perms.as_deref());
+            let net_on = !network_off(st.perms.as_deref());
+            if net_on {
+                if offs_at_redial.is_some_and(|o| o != offs) {
+                    // Back from an off spell: its empty rounds were not dark.
+                    dark_redial_empty = 0;
+                    book_spent = false;
+                }
+                offs_at_redial = Some(offs);
+            }
             let redial_interval = if alive_n == 0 && !(book_spent && dials.in_flight()) {
                 cfg.peerless.dark_delay(dark_redial_empty)
             } else {
                 Duration::from_secs(15)
             };
-            let offs = network_off_spells(st.perms.as_deref());
-            let net_on = !network_off(st.perms.as_deref());
-            if net_on {
-                offs_at_redial = Some(offs);
-            }
             if dials.can_start_wave()
                 && alive_n < target
                 && net_on
@@ -1595,7 +1615,9 @@ pub async fn ibd_outcome_cancellable(
                     &represented,
                     hub.tip_height(),
                 );
-                book_spent = alive_n == 0 && wave.is_empty();
+                wave_offs = Some(offs);
+                book_spent =
+                    alive_n == 0 && wave.is_empty() && network_on_since(st.perms.as_deref(), offs);
                 last_redial = Instant::now();
             }
 
@@ -1722,7 +1744,7 @@ pub async fn ibd_outcome_cancellable(
             // While the network is off, or after an off spell until the next
             // redial decision, nothing was dialed: wait instead.
             if st.slots.iter().all(|s| !s.alive)
-                && offs_at_redial == Some(network_off_spells(st.perms.as_deref()))
+                && offs_at_redial.is_some_and(|o| network_on_since(st.perms.as_deref(), o))
             {
                 let tip_h = hub.tip_height().unwrap_or(0);
                 match all_peers_dead_action(st, tip_h, dials.in_flight(), cfg.peerless) {
