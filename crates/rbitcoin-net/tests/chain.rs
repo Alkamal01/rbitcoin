@@ -7154,6 +7154,60 @@ fn chain_invalid_marks_chaintips_and_proposal_mtp_neighborhood() {
     }
 }
 
+/// The IBD anchor stays published after catch-up. An invalid sibling of every
+/// block must not cost a walk down to that anchor for each earlier one, and an
+/// invalid header above the anchor still caps an unproved look-ahead.
+#[test]
+fn invalid_siblings_do_not_rewalk_the_chain_to_the_ibd_anchor() {
+    const BLOCKS: u32 = 48;
+    let (_dir, hub) = tmp_genesis_hub();
+    let gen = hub.tip_hash().unwrap();
+    let t0 = hub.tip_header().unwrap().time;
+    let epoch = hub.ibd_header_epoch();
+    let look = BlockHash::from_byte_array([0x45; 32]);
+    assert_eq!(
+        hub.publish_ibd_header_tip(epoch, vec![(gen, 0), (look, BLOCKS + 9)]),
+        Some(epoch)
+    );
+    let mut prev = gen;
+    let mut last_mark_steps = 0;
+    for h in 1..=BLOCKS {
+        let good = mine(prev, t0 + h, h);
+        let bad = mine_distinct(prev, t0 + h, h, &[good.block_hash()]);
+        hub.accept_block(good.clone()).unwrap();
+        hub.ensure_header(&bad.header).unwrap();
+        let _ = hub.take_stored_height_walk_steps();
+        hub.note_invalid_block(bad.block_hash());
+        last_mark_steps = hub.take_stored_height_walk_steps();
+        prev = good.block_hash();
+    }
+    assert!(
+        last_mark_steps <= u64::from(BLOCKS),
+        "one mark walked {last_mark_steps} headers for {BLOCKS} invalid siblings"
+    );
+    assert_eq!(hub.best_header_height(), BLOCKS);
+
+    let (_dir, hub) = tmp_genesis_hub();
+    let gen = hub.tip_hash().unwrap();
+    let b1 = mine(gen, t0 + 1, 1);
+    let b2 = mine(b1.block_hash(), t0 + 2, 2);
+    let s3 = mine(b2.block_hash(), t0 + 3, 3);
+    let s4 = mine(s3.block_hash(), t0 + 4, 4);
+    hub.accept_block(b1.clone()).unwrap();
+    hub.accept_block(b2).unwrap();
+    hub.ensure_header(&s3.header).unwrap();
+    hub.ensure_header(&s4.header).unwrap();
+    let epoch = hub.ibd_header_epoch();
+    hub.publish_ibd_header_tip(epoch, vec![(b1.block_hash(), 1), (look, 9)]);
+    assert_eq!(hub.best_header_height(), 9);
+    hub.note_invalid_block(s4.block_hash());
+    assert_eq!(
+        hub.best_header_height(),
+        3,
+        "the look-ahead may run through the invalid header"
+    );
+}
+
 /// IBD look-ahead height is the last increasing anchor on the fast path.
 /// A stale epoch, a decreasing walk, and a new invalid mark refuse the
 /// publish. Refresh after an invalid ancestor keeps the proved prefix.
