@@ -479,8 +479,10 @@ async fn ibd_waits_out_network_off() {
     ));
 
     // Off once right after the first peer connects, then again once the
-    // sync loop has asked it for headers. Either way catch-up waits.
-    for main_loop in [false, true] {
+    // sync loop has asked it for headers. Either way catch-up waits. Last,
+    // off and straight back on: a spell shorter than a loop turn still
+    // closes the peer, and the redial that follows is not held back.
+    for (main_loop, quick) in [(false, false), (true, false), (true, true)] {
         let (stream, from) = tokio::select! {
             r = &mut sync => panic!("catch-up ended instead of dialing: {r:?}"),
             a = tokio::time::timeout(Duration::from_secs(10), listener.accept()) => {
@@ -510,6 +512,9 @@ async fn ibd_waits_out_network_off() {
             }
         }
         node.peers.set_network_active(false);
+        if quick {
+            node.peers.set_network_active(true);
+        }
         // Catch-up drops the peer itself: read until the node closes it.
         let closed = async {
             while reader
@@ -524,18 +529,20 @@ async fn ibd_waits_out_network_off() {
                 c.expect("catch-up closes its peer when the network goes off");
             }
         }
-        // Several catch-up turns with no live peer and nothing to dial.
-        tokio::select! {
-            r = &mut sync => panic!("catch-up gave up while the network was off: {r:?}"),
-            _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+        if !quick {
+            // Several catch-up turns with no live peer and nothing to dial.
+            tokio::select! {
+                r = &mut sync => panic!("catch-up gave up while the network was off: {r:?}"),
+                _ = tokio::time::sleep(Duration::from_millis(300)) => {}
+            }
+            node.peers.set_network_active(true);
         }
         drop((reader, socket));
-        node.peers.set_network_active(true);
     }
     let (stream, from) = tokio::select! {
         r = &mut sync => panic!("catch-up ended instead of dialing again: {r:?}"),
-        a = tokio::time::timeout(Duration::from_secs(10), listener.accept()) => {
-            a.expect("catch-up dials again once the network is back on").unwrap()
+        a = tokio::time::timeout(Duration::from_secs(2), listener.accept()) => {
+            a.expect("catch-up dials again at once, with no cooldown").unwrap()
         }
     };
     let _third = handshake(stream, from).await;

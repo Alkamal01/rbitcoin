@@ -831,7 +831,7 @@ pub fn dial_result_banned(perms: Option<&rbitcoin_net::peers::PeerHub>, net: Net
 /// the hub, so the sync loop sweeps them with this on its cadence.
 pub fn drop_banned_slots(st: &mut super::state::IbdWorkState) {
     let Some(p) = st.perms.clone() else { return };
-    drop_slots_where(st, |net| p.net_banned(net));
+    drop_slots_where(st, |s| p.net_banned(s.net));
 }
 
 /// Whether `setnetworkactive false` holds. No hub wired: never.
@@ -852,20 +852,21 @@ pub fn network_on_since(perms: Option<&rbitcoin_net::peers::PeerHub>, offs: u64)
     network_off_spells(perms) == offs && !network_off(perms)
 }
 
-/// Drop every slot while the network is off. `set_network_active` stops
-/// PeerHub sessions; IBD slots live outside the hub, so the sync loop
-/// sweeps them with this beside [`drop_banned_slots`].
+/// Drop every slot an off spell has reached: the network is off, or a spell
+/// started after its dial ([`PeerSlot::dial_offs`]), however short.
+/// `set_network_active` stops PeerHub sessions; IP and onion slots live
+/// outside the hub, so the sync loop sweeps them with this beside
+/// [`drop_banned_slots`].
 pub fn drop_slots_while_network_off(st: &mut super::state::IbdWorkState) {
-    if network_off(st.perms.as_deref()) {
-        drop_slots_where(st, |_| true);
-    }
+    let perms = st.perms.clone();
+    drop_slots_where(st, |s| !network_on_since(perms.as_deref(), s.dial_offs));
 }
 
-fn drop_slots_where(st: &mut super::state::IbdWorkState, drop: impl Fn(NetAddr) -> bool) {
+fn drop_slots_where(st: &mut super::state::IbdWorkState, drop: impl Fn(&PeerSlot) -> bool) {
     let gone: Vec<usize> = st
         .slots
         .iter()
-        .filter(|s| s.alive && drop(s.net))
+        .filter(|s| s.alive && drop(s))
         .map(|s| s.id)
         .collect();
     if gone.is_empty() {
