@@ -673,6 +673,51 @@ async fn ibd_first_search_dials_at_once_after_network_off() {
     node.shutdown().await;
 }
 
+/// A dial that ends during an off spell records nothing against its
+/// address, even when the network is back on before the dial ends: the off
+/// sweep may have stopped it, and that says nothing about the peer.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn dial_ended_by_an_off_spell_is_no_failure() {
+    use rbitcoin_ibd::ibd::dial::DialFailKind;
+
+    let dir = tmp_dir("network-off-dial");
+    let node = start_node(&dir).await;
+    // Accepts and never answers: the dial waits out its timeout.
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let silent = rbitcoin_net::NetAddr::Ip(listener.local_addr().unwrap());
+    let mut book = rbitcoin_net::AddrMan::new();
+    book.add_addr(silent);
+    let (body, _body) = tokio::sync::mpsc::unbounded_channel();
+    let (ctrl, _ctrl) = tokio::sync::mpsc::unbounded_channel();
+    let mut dials = Dials::new(DialEnv {
+        magic: node.magic,
+        local_addr: node.local_addr,
+        sinks: PeerEventSinks {
+            rpc_id: None,
+            body,
+            ctrl,
+        },
+        connect_timeout: Duration::from_millis(400),
+        dialer: rbitcoin_net::socks::Dialer::Direct,
+        clock: rbitcoin_consensus::NodeClock::new(),
+        perms: Some(Arc::clone(&node.peers)),
+        connect: Vec::new(),
+    });
+    let wave = dials.start_wave(&book, 1, HashSet::new(), &[], &[], Some(0));
+    assert_eq!(wave, [silent]);
+    let _held = listener.accept().await.unwrap();
+    node.peers.set_network_active(false);
+    node.peers.set_network_active(true);
+    let mut failed = Vec::new();
+    let until = tokio::time::Instant::now() + Duration::from_secs(5);
+    while failed.is_empty() && tokio::time::Instant::now() < until {
+        failed = dials.wait_finished(Duration::from_millis(50)).await.failed;
+    }
+    assert_eq!(failed, [(silent, DialFailKind::NetworkOff)]);
+    dials.shutdown().await;
+    node.shutdown().await;
+}
+
 /// A block can make the tip current after startup chose catch-up and before
 /// catch-up dials. A connected peer still wins over that tip, although a dial
 /// beside it hangs: catch-up takes the peer's longer chain. With no peer

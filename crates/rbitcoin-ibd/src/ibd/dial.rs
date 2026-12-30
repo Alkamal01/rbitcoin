@@ -219,8 +219,9 @@ pub enum DialFailKind {
     /// strike, so the address is dialable again the moment the ban
     /// is lifted.
     Banned,
-    /// Refused because `setnetworkactive false` held: a policy outcome
-    /// like [`Self::Banned`], with nothing recorded against the address.
+    /// Refused, or ended by an off spell, while `setnetworkactive false`
+    /// held: a policy outcome like [`Self::Banned`], with nothing recorded
+    /// against the address.
     NetworkOff,
 }
 
@@ -235,7 +236,6 @@ impl DialFailKind {
 pub fn classify_dial_err(e: &NetError) -> DialFailKind {
     match e {
         NetError::Protocol("banned") => DialFailKind::Banned,
-        NetError::Protocol(rbitcoin_net::NETWORK_NOT_ACTIVE) => DialFailKind::NetworkOff,
         e if e.peer_lacks_v2() => DialFailKind::Incompatible,
         _ => DialFailKind::Network,
     }
@@ -397,23 +397,25 @@ impl Dials {
         let to = env.dialer.connect_timeout(addr, env.connect_timeout);
         let (magic, local_addr) = (env.magic, env.local_addr);
         let (sinks, dialer, perms) = (env.sinks.clone(), env.dialer.clone(), env.perms.clone());
+        // The off sweep stops a dial mid-handshake with an ordinary
+        // disconnect, so the error alone cannot tell: count the spells.
+        let hub = perms.clone();
+        let offs = network_off_spells(hub.as_deref());
         let task = self.tasks.spawn(async move {
             let fut = spawn_peer(
                 id, addr, magic, local_addr, tip_h, sinks, dialer, perms, conn_type,
             );
-            match tokio::time::timeout(to, fut).await {
-                Ok(Ok(slot)) => Ok(slot),
-                Ok(Err(e)) => {
-                    let kind = classify_dial_err(&e);
-                    Err((id, addr, kind, e.to_string()))
-                }
-                Err(_) => Err((
-                    id,
-                    addr,
-                    DialFailKind::Network,
-                    format!("connect timeout ({to:?})"),
-                )),
-            }
+            let (kind, msg) = match tokio::time::timeout(to, fut).await {
+                Ok(Ok(slot)) => return Ok(slot),
+                Ok(Err(e)) => (classify_dial_err(&e), e.to_string()),
+                Err(_) => (DialFailKind::Network, format!("connect timeout ({to:?})")),
+            };
+            let kind = if network_off_spells(hub.as_deref()) == offs {
+                kind
+            } else {
+                DialFailKind::NetworkOff
+            };
+            Err((id, addr, kind, msg))
         });
         self.pending.insert(task.id(), addr);
         self.wave.insert(task.id());
