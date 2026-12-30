@@ -410,7 +410,10 @@ impl Dials {
                 id, addr, magic, local_addr, tip_h, sinks, dialer, perms, conn_type,
             );
             let (kind, msg) = match tokio::time::timeout(to, fut).await {
-                Ok(Ok(slot)) => return Ok(slot),
+                Ok(Ok(mut slot)) => {
+                    slot.dial_offs = offs;
+                    return Ok(slot);
+                }
                 Ok(Err(e)) => (classify_dial_err(&e), e.to_string()),
                 Err(_) => (DialFailKind::Network, format!("connect timeout ({to:?})")),
             };

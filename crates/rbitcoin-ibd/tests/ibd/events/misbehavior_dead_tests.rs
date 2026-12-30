@@ -84,3 +84,32 @@ fn onion_death_and_explicit_disconnect_cool_the_actual_identity() {
         );
     }
 }
+
+/// A peer an off spell disconnected says nothing about its address: no
+/// failure and no cooldown, even once the network is back on. Misbehavior
+/// still cools.
+#[test]
+fn death_after_an_off_spell_is_no_failure() {
+    use rbitcoin_net::NetAddr;
+    for (reason, cooled) in [
+        ("reported peer disconnected", false),
+        ("peer misbehavior threshold", true),
+    ] {
+        let slot = dummy_slot(1);
+        let net = NetAddr::from_socket(slot.addr);
+        let mut st = IbdWorkState::new(vec![slot], None, Some(0));
+        let hub = std::sync::Arc::new(rbitcoin_net::peers::PeerHub::new());
+        st.perms = Some(std::sync::Arc::clone(&hub));
+        let mut book = AddrMan::new();
+        book.note_connected_addr(net);
+        hub.set_network_active(false);
+        hub.set_network_active(true);
+        apply_peer_dead(&mut st, &mut book, 1, reason.to_string());
+        assert_eq!(st.addr_cooldown.contains_key(&net), cooled, "{reason}");
+        assert_eq!(
+            book.flags_of(&net).failed_last_connect(),
+            cooled,
+            "{reason}"
+        );
+    }
+}

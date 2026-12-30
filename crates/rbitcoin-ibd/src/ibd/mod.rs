@@ -908,9 +908,12 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
             if banned {
                 warn!("ibd: drop banned initial peer[{}] {}", s.id, s.net);
             }
-            let off = network_off(perms);
+            let off = !network_on_since(perms, s.dial_offs);
             if off {
-                info!("ibd: network off, drop initial peer[{}] {}", s.id, s.net);
+                info!(
+                    "ibd: network off during its dial, drop initial peer[{}] {}",
+                    s.id, s.net
+                );
             }
             !banned && !off
         });
@@ -934,8 +937,8 @@ impl<C: Fn() -> bool> FirstPeers<'_, C> {
 /// Note the dials that ended in the book and give each new peer a slot.
 /// Returns how many took one. A peer whose address connected on another path,
 /// is cooling, or was banned while its dial was in flight is dropped here, as
-/// is any peer while the network is off: an installed slot takes header and
-/// block work at once.
+/// is one whose dial an off spell overlapped: an installed slot takes header
+/// and block work at once.
 fn take_dialed(
     st: &mut IbdWorkState,
     dials: &mut dial::Dials,
@@ -968,8 +971,11 @@ fn take_dialed(
             warn!("ibd: drop banned dial peer[{}] {}", s.id, s.addr);
             continue;
         }
-        if network_off(st.perms.as_deref()) {
-            info!("ibd: network off, drop dial peer[{}] {}", s.id, s.addr);
+        if !network_on_since(st.perms.as_deref(), s.dial_offs) {
+            info!(
+                "ibd: network off during its dial, drop dial peer[{}] {}",
+                s.id, s.addr
+            );
             continue;
         }
         exit::note_peer_connected(st, s.peer_height, tip_h.unwrap_or(0));
