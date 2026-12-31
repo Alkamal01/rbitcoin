@@ -16,8 +16,8 @@
 //!    at a **strictly** higher feerate, so equal-feerate groups stay apart.
 //!
 //! The steps, the order of random choices and the cost units are Core's.
-//! The choices come from a per-run seed, as in Core, so a peer cannot
-//! predict which clusters run out of budget.
+//! The choices come from a seed peers cannot predict, as in Core, but one
+//! fixed per cluster content, so readers of one cluster agree.
 //!
 //! Cost: the budget bounds the improvement work, as in Core; making the
 //! chunks topological and writing the order out are not counted against it,
@@ -244,7 +244,7 @@ impl DepGraph {
         if self.len() <= 1 {
             return ((0..self.len()).collect(), true);
         }
-        let mut forest = Forest::new(self, Rng::seeded());
+        let mut forest = Forest::new(self, Rng::for_graph(self));
         forest.make_topological();
         if forest.cost < max_cost {
             forest.start_optimizing();
@@ -315,17 +315,30 @@ impl DepGraph {
 /// work units of the `Forest` cost model.
 pub const ACCEPTABLE_COST: u64 = 75_000;
 
-/// Fast non-cryptographic generator (xorshift64*), seeded per run so a peer
-/// cannot predict which clusters are slow to linearize. Core does the same.
+/// Fast non-cryptographic generator (xorshift64*). Core seeds each run at
+/// random so a peer cannot predict which clusters are slow to linearize.
+/// Here the seed is a hash of the cluster under a key drawn once per
+/// process: peers still cannot predict it, and every reader of one cluster
+/// with the same fees gets the same order, even when the budget runs out
+/// (Core gets that by keeping one order per cluster).
 struct Rng(u64);
 
 impl Rng {
-    fn seeded() -> Self {
+    fn for_graph(graph: &DepGraph) -> Self {
         use std::hash::{BuildHasher, Hasher};
-        let seed = std::collections::hash_map::RandomState::new()
-            .build_hasher()
-            .finish();
-        Self(seed | 1)
+        static KEY: std::sync::OnceLock<std::collections::hash_map::RandomState> =
+            std::sync::OnceLock::new();
+        let mut h = KEY
+            .get_or_init(std::collections::hash_map::RandomState::new)
+            .build_hasher();
+        for (rate, anc) in graph.feerate.iter().zip(&graph.ancestors) {
+            h.write_i128(rate.fee);
+            h.write_u64(rate.size);
+            for w in &anc.0 {
+                h.write_u64(*w);
+            }
+        }
+        Self(h.finish() | 1)
     }
 
     fn next(&mut self) -> u64 {

@@ -101,8 +101,9 @@ fn linearize_reaches_the_optimal_diagram_on_random_clusters() {
         let graph = DepGraph::new(fees.clone(), &parents);
         let order = graph.linearize();
         // A budget too small to finish still gives every transaction once,
-        // parents first.
+        // parents first, and the same order to each reader of the cluster.
         let (short, _) = graph.linearize_within(300);
+        assert_eq!(short, graph.linearize_within(300).0, "round {round}");
         for lin in [&order, &short] {
             let mut seen = vec![false; n];
             for &i in lin {
