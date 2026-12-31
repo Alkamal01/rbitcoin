@@ -1003,7 +1003,7 @@ impl TxGraph {
     /// `gone` left the pool earlier and is on neither side.
     pub(crate) fn replacement_improves_diagram(
         &self,
-        own: FeeFrac,
+        own: (Txid, FeeFrac),
         parents: &BTreeSet<Txid>,
         evicted: &BTreeSet<Txid>,
         gone: &BTreeSet<Txid>,
@@ -1061,18 +1061,31 @@ impl TxGraph {
     }
 
     /// Chunk feerates of `members`, with a tx that is not in the pool as a
-    /// child of `added.1`.
+    /// child of `added.1`. That tx sits at its txid's place, as it will once
+    /// admitted, so a run the budget cuts short orders the same graph the
+    /// pool will.
     fn chunks_with(
         &self,
         members: &BTreeSet<Txid>,
-        added: Option<(FeeFrac, &BTreeSet<Txid>)>,
+        added: Option<((Txid, FeeFrac), &BTreeSet<Txid>)>,
         delta: &impl Fn(Txid) -> i64,
     ) -> Vec<FeeFrac> {
-        let ids: Vec<Txid> = members.iter().copied().collect();
+        let mut ids: Vec<Txid> = members.iter().copied().collect();
         let (mut feerates, mut parents) = self.dep_parts(&ids, delta);
-        if let Some((own, of)) = added {
-            parents.push((0..ids.len()).filter(|i| of.contains(&ids[*i])).collect());
-            feerates.push(own);
+        if let Some(((txid, own), of)) = added {
+            let at = ids.partition_point(|t| *t < txid);
+            for ps in &mut parents {
+                for p in ps.iter_mut().filter(|p| **p >= at) {
+                    *p += 1;
+                }
+            }
+            let own_parents = (0..ids.len())
+                .filter(|i| of.contains(&ids[*i]))
+                .map(|i| if i >= at { i + 1 } else { i })
+                .collect();
+            ids.insert(at, txid);
+            feerates.insert(at, own);
+            parents.insert(at, own_parents);
         }
         let order = DepGraph::new(feerates.clone(), &parents).linearize();
         let in_order: Vec<FeeFrac> = order.into_iter().map(|i| feerates[i]).collect();
