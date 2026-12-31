@@ -1070,3 +1070,110 @@ fn worst_chunk_is_the_tail_when_the_floored_rate_rises() {
     let (_, worst) = g.worst_chunk().expect("non-empty");
     assert_eq!(worst.txids, vec![cid], "only the tail is evicted");
 }
+
+/// Model check: the replacement check orders the graph the pool will hold.
+/// Bipartite 64-tx clusters (cheap parents, costly children) often run out
+/// of the 75,000-unit budget, and there where the candidate sits changes the
+/// order found. The search uses only the public linearizer to find such a
+/// cluster under this process's key; the check's diagram with the candidate
+/// in it must then match the pool's once the candidate is inserted.
+#[test]
+fn replacement_check_orders_the_graph_the_pool_will_hold() {
+    use rbitcoin_mempool::linearize::{chunk_feerates, improves_diagram, DepGraph, FeeFrac};
+    const PARENTS: usize = 40;
+    const N: usize = 64;
+    let mut seed = 0x2545_f491_4f6c_dd1du64;
+    let mut next = |bound: u64| {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed % bound
+    };
+    let order_rates = |ids: &[Txid],
+                       rate: &BTreeMap<Txid, FeeFrac>,
+                       ps: &BTreeMap<Txid, Vec<Txid>>| {
+        let at = |t: &Txid| ids.iter().position(|x| x == t).unwrap();
+        let feerates: Vec<FeeFrac> = ids.iter().map(|t| rate[t]).collect();
+        let parents: Vec<Vec<usize>> = ids.iter().map(|t| ps[t].iter().map(at).collect()).collect();
+        let (lin, optimal) = DepGraph::new(feerates.clone(), &parents).linearize_within(75_000);
+        let rates = chunk_feerates(&lin.iter().map(|&i| feerates[i]).collect::<Vec<_>>());
+        (rates, optimal)
+    };
+    let same = |a: &[FeeFrac], b: &[FeeFrac]| !improves_diagram(a, b) && !improves_diagram(b, a);
+    for round in 0..300u32 {
+        let r = round.to_le_bytes();
+        let mut txs = Vec::with_capacity(N);
+        for p in 0..PARENTS {
+            let mut tag = [0u8; 32];
+            tag[..4].copy_from_slice(&r);
+            tag[4] = p as u8;
+            let mut tx = spend_op(tag, 0, 1000);
+            tx.output = vec![tx.output[0].clone(); N - PARENTS];
+            txs.push(tx);
+        }
+        let mut parents_of: BTreeMap<Txid, Vec<Txid>> = BTreeMap::new();
+        for c in 0..N - PARENTS {
+            let mut ps: Vec<usize> = (0..PARENTS).filter(|_| next(100) < 15).collect();
+            if ps.is_empty() {
+                ps.push(next(PARENTS as u64) as usize);
+            }
+            let prevouts: Vec<(Txid, u32)> = ps
+                .iter()
+                .map(|&p| (txs[p].compute_txid(), c as u32))
+                .collect();
+            let tx = spend_all(&prevouts, 1, c as u8);
+            parents_of.insert(tx.compute_txid(), prevouts.iter().map(|o| o.0).collect());
+            txs.push(tx);
+        }
+        let mut rate = BTreeMap::new();
+        for (i, tx) in txs.iter().enumerate() {
+            let (fee, weight) = if i < PARENTS {
+                (1 + next(100), 100 + next(100))
+            } else {
+                (1000 + next(3000), 100 + next(100))
+            };
+            parents_of.entry(tx.compute_txid()).or_default();
+            rate.insert(tx.compute_txid(), FeeFrac::new(fee as i64, weight));
+        }
+        let own = txs[N - 1].compute_txid();
+        let mut held: Vec<Txid> = rate.keys().copied().collect();
+        let mut appended: Vec<Txid> = held.iter().copied().filter(|t| *t != own).collect();
+        appended.push(own);
+        held.sort();
+        let (at_place, optimal) = order_rates(&held, &rate, &parents_of);
+        let (at_end, _) = order_rates(&appended, &rate, &parents_of);
+        if optimal || same(&at_place, &at_end) {
+            continue;
+        }
+
+        let mut g = TxGraph::new();
+        for (slot, tx) in txs[..N - 1].iter().enumerate() {
+            let mut e = entry_for(tx, rate[&tx.compute_txid()].fee as u64, slot as u32);
+            e.weight = rate[&tx.compute_txid()].size;
+            g.insert(e, tx);
+        }
+        let parents: BTreeSet<Txid> = parents_of[&own].iter().copied().collect();
+        let (_, checked) = rbitcoin_mempool::testutil::replacement_diagrams(
+            &g,
+            (own, rate[&own]),
+            &parents,
+            &BTreeSet::new(),
+        );
+        let mut e = entry_for(&txs[N - 1], rate[&own].fee as u64, (N - 1) as u32);
+        e.weight = rate[&own].size;
+        g.insert(e, &txs[N - 1]);
+        let held: Vec<FeeFrac> = g
+            .cluster_of(&own)
+            .unwrap()
+            .chunks
+            .iter()
+            .map(|c| FeeFrac::new(c.fee_sat as i64, c.weight))
+            .collect();
+        assert!(
+            same(&checked, &held),
+            "round {round}: check {checked:?} pool {held:?}"
+        );
+        return;
+    }
+    panic!("no cluster where the candidate's place changes a cut-short run");
+}

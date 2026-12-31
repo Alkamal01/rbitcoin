@@ -1009,6 +1009,20 @@ impl TxGraph {
         gone: &BTreeSet<Txid>,
         delta: &impl Fn(Txid) -> i64,
     ) -> bool {
+        let (old, new) = self.replacement_diagrams(own, parents, evicted, gone, delta);
+        improves_diagram(&old, &new)
+    }
+
+    /// The two sides [`Self::replacement_improves_diagram`] compares: chunk
+    /// feerates of the touched clusters before and after, best first.
+    pub(crate) fn replacement_diagrams(
+        &self,
+        own: (Txid, FeeFrac),
+        parents: &BTreeSet<Txid>,
+        evicted: &BTreeSet<Txid>,
+        gone: &BTreeSet<Txid>,
+        delta: &impl Fn(Txid) -> i64,
+    ) -> (Vec<FeeFrac>, Vec<FeeFrac>) {
         let without = evicted | gone;
         let joined = self.connected_except(parents, &without);
         let mut old = Vec::new();
@@ -1031,7 +1045,7 @@ impl TxGraph {
         for side in [&mut old, &mut new] {
             side.sort_by(|a, b| b.rank(a));
         }
-        improves_diagram(&old, &new)
+        (old, new)
     }
 
     /// Fee and weight of each chunk a block takes one of `txids` in, once
