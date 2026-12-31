@@ -1279,6 +1279,27 @@ fn chain_ops_big_cluster_ordering(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
     let mem = rpc_ok0(ctx, "getmempoolinfo");
     assert_eq!(mem["optimal"], true, "big cluster: kept order finished: {mem}");
 
+    // Replace each leaf that rides in a chunk at least 10% below its own feerate,
+    // with the least fee bump. Libre's feerate rule refuses these (the chunk
+    // is below the leaf alone), so only Core's diagram rule can admit them,
+    // judged on the pool's kept orders.
+    let mut replaced = 0;
+    for i in (1..=N).filter(|&i| children[i].is_empty()) {
+        let e = rpc_ok(ctx, "getmempoolentry", vec![json!(txs[i].compute_txid().to_string())]);
+        let chunk_sat = (e["fees"]["chunk"].as_f64().unwrap() * 1e8).round() as u64;
+        let chunk_vb = e["chunkweight"].as_u64().unwrap() / 4;
+        let own_vb = txs[i].vsize() as u64;
+        if chunk_vb == own_vb || 10 * (own_vb + extra[i]) * chunk_vb <= 11 * chunk_sat * own_vb {
+            continue;
+        }
+        let mut bumped = txs[i].clone();
+        bumped.output[0].value -= Amount::from_sat(own_vb / 10 + 1);
+        let r = dispatch(ctx, "sendrawtransaction", vec![json!(tx_hex(&bumped))]);
+        assert!(r.is_ok(), "big cluster: leaf {i} replaced by the diagram rule: {r:?}");
+        replaced += 1;
+    }
+    assert!(replaced >= 5, "big cluster: {replaced} leaves replaced");
+
     // Back to the default limit: the pool drops the cluster.
     ctx.mempool.set_cluster_limits(Some(64), None);
     let mem = rpc_ok0(ctx, "getmempoolinfo");

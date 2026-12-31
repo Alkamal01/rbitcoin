@@ -1129,7 +1129,9 @@ impl TxGraph {
 
     /// Whether the pool's feerate diagram improves when `own`, a child of
     /// `parents`, takes the place of `evicted` (Core `ImprovesFeerateDiagram`).
-    /// `gone` left the pool earlier and is on neither side.
+    /// `gone` left the pool earlier and is on neither side. The old side is
+    /// the clusters' kept orders; the new side starts from them with `own`
+    /// last, as Core's staging graph does.
     pub(crate) fn replacement_improves_diagram(
         &self,
         own: (Txid, FeeFrac),
@@ -1209,35 +1211,44 @@ impl TxGraph {
     }
 
     /// Chunk feerates of `members`, with a tx that is not in the pool as a
-    /// child of `added.1`. That tx sits at its txid's place, as it will once
-    /// admitted, so a run the budget cuts short orders the same graph the
-    /// pool will.
+    /// child of `added.1`.
     fn chunks_with(
         &self,
         members: &BTreeSet<Txid>,
         added: Option<((Txid, FeeFrac), &BTreeSet<Txid>)>,
         delta: &impl Fn(Txid) -> i64,
     ) -> Vec<FeeFrac> {
-        let mut ids: Vec<Txid> = members.iter().copied().collect();
-        let (mut feerates, mut parents) = self.dep_parts(&ids, delta);
-        if let Some(((txid, own), of)) = added {
-            let at = ids.partition_point(|t| *t < txid);
-            for ps in &mut parents {
-                for p in ps.iter_mut().filter(|p| **p >= at) {
-                    *p += 1;
-                }
-            }
-            let own_parents = (0..ids.len())
-                .filter(|i| of.contains(&ids[*i]))
-                .map(|i| if i >= at { i + 1 } else { i })
+        let Some(((txid, own), of)) = added else {
+            let (order, _) = self.linearize_members(members, delta);
+            let rates: Vec<FeeFrac> = order
+                .iter()
+                .map(|t| FeeFrac::new(self.modified_fee(t, delta), self.adjusted_weight_of(t)))
                 .collect();
-            ids.insert(at, txid);
-            feerates.insert(at, own);
-            parents.insert(at, own_parents);
+            return chunk_feerates(&rates);
+        };
+        // The candidate sits at its txid's place, as it will once admitted,
+        // and comes last in the order the run starts from.
+        let mut ids: Vec<Txid> = members.iter().copied().collect();
+        let at = ids.partition_point(|t| *t < txid);
+        let (mut feerates, mut parents) = self.dep_parts(&ids, delta);
+        for ps in &mut parents {
+            for p in ps.iter_mut().filter(|p| **p >= at) {
+                *p += 1;
+            }
         }
-        let order = DepGraph::new(feerates.clone(), &parents).linearize();
-        let in_order: Vec<FeeFrac> = order.into_iter().map(|i| feerates[i]).collect();
-        chunk_feerates(&in_order)
+        let own_parents = (0..ids.len())
+            .filter(|i| of.contains(&ids[*i]))
+            .map(|i| if i >= at { i + 1 } else { i })
+            .collect();
+        ids.insert(at, txid);
+        feerates.insert(at, own);
+        parents.insert(at, own_parents);
+        let mut old: Vec<usize> = (0..ids.len()).filter(|&i| i != at).collect();
+        old.sort_by_key(|&i| self.order.get(&ids[i]).copied());
+        old.push(at);
+        let (order, _, _) =
+            DepGraph::new(feerates.clone(), &parents).linearize_from(&old, ACCEPTABLE_COST, 0);
+        chunk_feerates(&order.into_iter().map(|i| feerates[i]).collect::<Vec<_>>())
     }
 
     /// Whether `txids` touch more than `limit` distinct clusters. Each
