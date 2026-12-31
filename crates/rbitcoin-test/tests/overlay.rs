@@ -1064,6 +1064,119 @@ async fn ephemeral_socks_isolated_broadcast() {
     b.stop().await;
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn i2p_isolated_broadcast_reaches_an_i2p_peer() {
+    let env = require_env();
+    let b_dir = TempDir::new().unwrap();
+    let a_dir = TempDir::new().unwrap();
+    let b_rpc = ephemeral_addr();
+    let a_rpc = ephemeral_addr();
+
+    write_rpc_token(b_dir.path());
+    let mut cfg_b = base_node(b_dir.path());
+    cfg_b.listen.p2p = P2pListen::Socket(ephemeral_addr());
+    cfg_b.listen.i2p_sam = Some(env.i2p_sam_b);
+    cfg_b.listen.i2p_accept_incoming = true;
+    cfg_b.listen.only_net = vec![OnlyNet::I2p];
+    cfg_b.rpc.listen = Some(b_rpc);
+    let b = spawn_node(cfg_b, b_rpc).await;
+
+    let b_priv = b_dir.path().join("i2p").join("p2p.priv");
+    let a_path = a_dir.path().to_path_buf();
+    let run = tokio::spawn(async move {
+        generate_n(b_rpc, 101).await;
+        let dest = wait_file(&b_priv, Duration::from_secs(180)).await;
+        let b32 = i2p_b32_from_dest(&dest);
+        wait_i2p_stream(env.i2p_sam, &b32, Duration::from_secs(180)).await;
+
+        write_rpc_token(&a_path);
+        let mut cfg_a = base_node(&a_path);
+        cfg_a.listen.p2p = P2pListen::Off;
+        cfg_a.listen.proxy = Some(env.tor_socks);
+        cfg_a.listen.i2p_sam = Some(env.i2p_sam);
+        cfg_a.listen.only_net = vec![OnlyNet::I2p];
+        cfg_a.listen.connect = vec![format!("{b32}:0").parse().unwrap()];
+        cfg_a.rpc.listen = Some(a_rpc);
+        let a = spawn_node(cfg_a, a_rpc).await;
+        let checks = tokio::spawn(isolated_i2p_send_checks(a_rpc, b_rpc, b32)).await;
+        let a_stopped = tokio::spawn(a.stop()).await;
+        checks.expect("I2P isolated broadcast checks");
+        a_stopped.expect("stop node A");
+    })
+    .await;
+
+    let b_stopped = tokio::spawn(b.stop()).await;
+    run.expect("I2P isolated broadcast journey");
+    b_stopped.expect("stop node B");
+}
+
+async fn isolated_i2p_send_checks(a_rpc: SocketAddr, b_rpc: SocketAddr, b32: String) {
+    wait_jsonrpc(
+        a_rpc,
+        "getblockcount",
+        json!([]),
+        Duration::from_secs(180),
+        |v| v["result"] == 101,
+    )
+    .await;
+    wait_jsonrpc(
+        a_rpc,
+        "getmempoolinfo",
+        json!([]),
+        Duration::from_secs(60),
+        |v| v["result"]["relay_enabled"] == true,
+    )
+    .await;
+    let before = wait_peer_network(a_rpc, "i2p", false, Duration::from_secs(180)).await;
+    let standing = handshaken_peer_on_network(&before, "i2p", false).expect("standing I2P peer");
+    assert!(
+        standing["addr"]
+            .as_str()
+            .is_some_and(|a| a.starts_with(&b32)),
+        "standing peer is not B: {before}"
+    );
+    let standing_id = standing["id"].clone();
+
+    let hash = jsonrpc(b_rpc, "getblockhash", json!([1])).await["result"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let blk = jsonrpc(b_rpc, "getblock", json!([hash, 2])).await;
+    let coinbase = blk["result"]["tx"][0]["txid"].as_str().unwrap();
+    let txid = bitcoin::Txid::from_str(coinbase).unwrap();
+    let spend = spend_anyone_can_spend(txid, 0, Amount::from_sat(4_999_990_000));
+    let sent = jsonrpc(a_rpc, "sendrawtransaction", json!([serialize_hex(&spend)])).await;
+    assert!(sent["error"].is_null(), "sendrawtransaction: {sent}");
+    let want = spend.compute_txid().to_string();
+
+    wait_jsonrpc(
+        b_rpc,
+        "getrawmempool",
+        json!([]),
+        Duration::from_secs(180),
+        |v| {
+            v["result"]
+                .as_array()
+                .is_some_and(|m| m.iter().any(|t| t == &want))
+        },
+    )
+    .await;
+    let after = jsonrpc(a_rpc, "getpeerinfo", json!([])).await;
+    let standing = after["result"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["id"] == standing_id)
+        .unwrap_or_else(|| panic!("standing peer {standing_id} left: {after}"));
+    for msg in ["inv", "tx"] {
+        let sent = standing["bytessent_per_msg"][msg].as_u64().unwrap_or(0);
+        assert_eq!(
+            sent, 0,
+            "standing session sent {msg} for the local tx: {after}"
+        );
+    }
+}
+
 #[tokio::test]
 #[should_panic(expected = "rpc getblockcount json:")]
 async fn jsonrpc_try_panics_when_the_body_is_not_json() {
