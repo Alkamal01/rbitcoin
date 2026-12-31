@@ -8,7 +8,9 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 use std::sync::OnceLock;
 
-use crate::linearize::{chunk_feerates, chunk_lengths, improves_diagram, DepGraph, FeeFrac};
+use crate::linearize::{
+    chunk_feerates, chunk_lengths, improves_diagram, DepGraph, FeeFrac, ACCEPTABLE_COST,
+};
 
 /// Hard cap on txs in one cluster.
 pub const MAX_CLUSTER_COUNT: usize = 64;
@@ -203,6 +205,9 @@ pub struct Cluster {
     /// Mining linearization ([`crate::linearize`]).
     pub linearization: Vec<Txid>,
     pub chunks: Vec<Chunk>,
+    /// Whether the linearizer finished within its budget, so the order is
+    /// optimal with minimal chunks.
+    pub optimal: bool,
 }
 
 /// Inclusive ancestor/descendant aggregates for RPC (self counts as 1).
@@ -255,6 +260,9 @@ pub struct TxGraph {
     pub worst_chunks: BTreeMap<(u64, Txid), Chunk>,
     /// Representative → rate key into [`Self::worst_chunks`].
     pub worst_rep_rate: HashMap<Txid, u64>,
+    /// Representative of each indexed cluster whose linearization ran out of
+    /// budget before it was known optimal.
+    non_optimal: BTreeSet<Txid>,
     /// Core `-limitclustercount` (default [`MAX_CLUSTER_COUNT`]).
     pub cluster_count_limit: usize,
     /// Core `-limitclustersize` as vbytes (default [`MAX_CLUSTER_VSIZE`]).
@@ -289,6 +297,7 @@ impl Default for TxGraph {
             fee_deltas: HashMap::new(),
             worst_chunks: BTreeMap::new(),
             worst_rep_rate: HashMap::new(),
+            non_optimal: BTreeSet::new(),
             cluster_count_limit: MAX_CLUSTER_COUNT,
             cluster_vsize_limit: MAX_CLUSTER_VSIZE,
             cluster_weight_limit: MAX_CLUSTER_WEIGHT,
@@ -331,6 +340,7 @@ impl TxGraph {
         self.invalidate_chunk_cache();
         self.worst_chunks.clear();
         self.worst_rep_rate.clear();
+        self.non_optimal.clear();
         self.over_limit.clear();
         let mut seen = HashSet::new();
         let ids: Vec<Txid> = self.entries.keys().copied().collect();
@@ -472,6 +482,14 @@ impl TxGraph {
         if let Some(rate) = self.worst_rep_rate.remove(&rep) {
             self.worst_chunks.remove(&(rate, rep));
         }
+        self.non_optimal.remove(&rep);
+    }
+
+    /// Whether every indexed cluster's order is known optimal (Core
+    /// getmempoolinfo `optimal`, `DoWork(0)`). A cluster over the limits is
+    /// not linearized and does not count, as Core skips an oversized graph.
+    pub fn ordering_optimal(&self) -> bool {
+        self.non_optimal.is_empty()
     }
 
     #[doc(hidden)]
@@ -486,6 +504,9 @@ impl TxGraph {
             return;
         };
         self.drop_cluster_index(rep);
+        if !c.optimal {
+            self.non_optimal.insert(rep);
+        }
         // Exact chunk feerates never rise along the linearization, so the
         // last chunk is the cluster's worst, and Core evicts it. Its floored
         // sat/kvB can still be above an earlier chunk's (vbytes round up), so
@@ -1179,13 +1200,14 @@ impl TxGraph {
         total_weight: u64,
         delta: impl Fn(Txid) -> i64,
     ) -> Option<Cluster> {
-        let linearization = self.linearize_delta(&members, &delta);
+        let (linearization, optimal) = self.linearize_members(&members, &delta);
         let chunks = self.chunkify_delta(&linearization, &delta);
         Some(Cluster {
             members,
             total_weight,
             linearization,
             chunks,
+            optimal,
         })
     }
 
@@ -1281,13 +1303,19 @@ impl TxGraph {
         members: &BTreeSet<Txid>,
         delta: &impl Fn(Txid) -> i64,
     ) -> Vec<Txid> {
+        self.linearize_members(members, delta).0
+    }
+
+    /// [`Self::linearize_delta`] and whether it finished within the budget.
+    fn linearize_members(
+        &self,
+        members: &BTreeSet<Txid>,
+        delta: &impl Fn(Txid) -> i64,
+    ) -> (Vec<Txid>, bool) {
         let ids: Vec<Txid> = members.iter().copied().collect();
         let (feerates, parents) = self.dep_parts(&ids, delta);
-        DepGraph::new(feerates, &parents)
-            .linearize()
-            .into_iter()
-            .map(|i| ids[i])
-            .collect()
+        let (order, optimal) = DepGraph::new(feerates, &parents).linearize_within(ACCEPTABLE_COST);
+        (order.into_iter().map(|i| ids[i]).collect(), optimal)
     }
 
     /// Split a linearization into chunks (Core `ChunkLinearization`).
@@ -1583,6 +1611,7 @@ impl TxGraph {
         self.by_wtxid.clear();
         self.worst_chunks.clear();
         self.worst_rep_rate.clear();
+        self.non_optimal.clear();
         self.over_limit.clear();
         self.joins.clear();
         self.spends.clear();

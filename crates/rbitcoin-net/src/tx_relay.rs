@@ -9884,6 +9884,12 @@ impl MempoolHub {
         )
     }
 
+    /// Whether every cluster's order is known optimal (Core getmempoolinfo
+    /// `optimal`).
+    pub fn ordering_optimal(&self) -> bool {
+        self.lock_read().graph.ordering_optimal()
+    }
+
     /// Defaults when no hub is attached (`MAX_CLUSTER_COUNT`, `MAX_CLUSTER_VSIZE`).
     pub fn default_cluster_limits() -> (u32, u64) {
         (

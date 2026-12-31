@@ -959,6 +959,7 @@ fn rpc_regtest_mature_chain_ops() {
     // coinbase value unchanged (`bad-cb-amount`).
     chain_ops_ephemeral_anchor(&ctx, &mut cbs);
     chain_ops_legacy_sighash_budget(&ctx, &mut cbs);
+    chain_ops_big_cluster_ordering(&ctx, &mut cbs);
 
     // Two networks cannot be one chain: the same hub behind a mainnet RPC view.
     ctx.network = Network::Mainnet;
@@ -1193,6 +1194,94 @@ fn chain_ops_estimate_fee_accepted(ctx: &RpcContext) {
         ],
     )
     .unwrap();
+}
+
+/// An operator raises `-limitclustercount`, and a 151-tx cluster arrives one
+/// tx at a time: a funding tx, then 150 txs that each spend one output of
+/// every parent. Its shape is fixed by a seed. From scratch, the per-cluster
+/// budget almost never finishes it (1 run in 1,000).
+fn chain_ops_big_cluster_ordering(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
+    const N: usize = 150;
+    let mem = rpc_ok0(ctx, "getmempoolinfo");
+    assert_eq!(mem["optimal"], true, "big cluster: small clusters finish: {mem}");
+    ctx.mempool.set_cluster_limits(Some(200), None);
+
+    let mut seed = 14u64;
+    let mut next = || {
+        seed ^= seed << 13;
+        seed ^= seed >> 7;
+        seed ^= seed << 17;
+        seed
+    };
+    let mut parents: Vec<Vec<usize>> = vec![vec![]];
+    for i in 1..=N {
+        let p: Vec<usize> = (1..i).filter(|_| next() % 100 < 6).collect();
+        parents.push(if p.is_empty() { vec![0] } else { p });
+    }
+    let extra: Vec<u64> = (0..=N)
+        .map(|i| if i == 0 { 0 } else { next() % 100 * 40 })
+        .collect();
+    let mut children: Vec<Vec<usize>> = vec![vec![]; N + 1];
+    for (i, ps) in parents.iter().enumerate().skip(1) {
+        for &p in ps {
+            children[p].push(i);
+        }
+    }
+
+    let h = cbs.take();
+    let mut txs: Vec<Transaction> = Vec::with_capacity(N + 1);
+    let mut values: Vec<Vec<u64>> = Vec::with_capacity(N + 1);
+    for i in 0..=N {
+        let (inputs, in_sat) = if i == 0 {
+            let cb = spend_generated_coinbase(ctx, h, 0, ScriptBuf::new()).1;
+            (cb.input, generated_coinbase_value(ctx, h))
+        } else {
+            let mut sat = 0;
+            let ins = parents[i]
+                .iter()
+                .map(|&p| {
+                    let vout = children[p].iter().position(|&c| c == i).unwrap();
+                    sat += values[p][vout];
+                    let mut tin = tx_in_max(txs[p].compute_txid(), vout as u32);
+                    tin.script_sig = op_true_script();
+                    tin
+                })
+                .collect();
+            (ins, sat)
+        };
+        let outs = children[i].len().max(1);
+        let mut tx = tx_v2(inputs, vec![op_true_out(0); outs]);
+        let vsize = tx.vsize() as u64;
+        let kin = if i == 0 { 41 } else { 42 * parents[i].len() as u64 };
+        assert_eq!(vsize, 10 + kin + 10 * outs as u64, "big cluster: tx {i} size");
+        let left = in_sat - vsize - extra[i];
+        let each = left / outs as u64;
+        assert!(each >= 10_000, "big cluster: tx {i} output {each} sat");
+        let mut vals = vec![each; outs];
+        vals[0] += left - each * outs as u64;
+        for (o, v) in tx.output.iter_mut().zip(&vals) {
+            o.value = Amount::from_sat(*v);
+        }
+        values.push(vals);
+        txs.push(tx);
+    }
+    for (i, tx) in txs.iter().enumerate() {
+        let r = dispatch(ctx, "sendrawtransaction", vec![json!(tx_hex(tx))]);
+        assert!(r.is_ok(), "big cluster: tx {i} accepted: {r:?}");
+    }
+    let cluster = rpc_ok(
+        ctx,
+        "getmempoolcluster",
+        vec![json!(txs[N].compute_txid().to_string())],
+    );
+    assert_eq!(cluster["txcount"], N + 1, "big cluster: one cluster: {cluster}");
+    let mem = rpc_ok0(ctx, "getmempoolinfo");
+    assert_eq!(mem["optimal"], false, "big cluster: not finished: {mem}");
+
+    // Back to the default limit: the pool drops the cluster.
+    ctx.mempool.set_cluster_limits(Some(64), None);
+    let mem = rpc_ok0(ctx, "getmempoolinfo");
+    assert_eq!(mem["optimal"], true, "big cluster: dropped: {mem}");
 }
 
 fn chain_ops_mempoolinfo_constants(ctx: &RpcContext) {

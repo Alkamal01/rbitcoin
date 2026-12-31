@@ -834,6 +834,7 @@ The journey also covers:
 
 Then ephemeral dust: a 0-fee version-3 parent with a 0-value anchor is `min relay fee not met` alone, fails `submitpackage` beside a child that leaves the anchor, enters with a child that spends it, and a replacement child that skips the anchor gets `missing-ephemeral-spends`.
 The legacy sighash budget to the byte: 500 distinct hashes charging exactly 32,000,000 bytes pass `testmempoolaccept`, and one more body byte is `legacy sighash work`.
+With `-limitclustercount` raised to 200, a 151-tx cluster arriving one tx at a time leaves `getmempoolinfo` `optimal` false, and lowering the limit back drops it and the flag returns to true.
 
 Last, a mainnet view of the same hub refuses the regtest-only methods and still takes `submitblock`.
 
