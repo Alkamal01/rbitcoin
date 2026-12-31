@@ -1215,11 +1215,17 @@ fn xorshift(mut seed: u64) -> impl FnMut(u64) -> u64 {
 /// Where the candidate sits changes a run the budget cuts short. The search
 /// uses only the public linearizer, under this process's key, to find a
 /// cluster where it does; the check's diagram with the candidate in it must
-/// then equal the pool's once the candidate is inserted.
+/// then equal the pool's once the candidate is inserted, on each of a few
+/// such clusters.
 #[test]
 fn replacement_check_orders_the_graph_the_pool_will_hold() {
+    // A cluster where placement changes a fresh run need not be one where
+    // it changes the run the check does, so check a few. Five caught every
+    // mistake tried, each in twelve processes.
+    const ROUNDS: u32 = 5;
     let mut next = xorshift(0x2545_f491_4f6c_dd1d);
     let none = BTreeMap::new();
+    let mut checked_rounds = 0u32;
     for round in 0..300u32 {
         let Some(b) = bipartite(round, 40, 24, &mut next) else {
             continue;
@@ -1246,22 +1252,30 @@ fn replacement_check_orders_the_graph_the_pool_will_hold() {
         );
         insert_rated(&mut g, &b.txs[63], b.rate[&own]);
         assert_eq!(checked, pool_rates(&g, &[own]), "round {round}");
-        return;
+        checked_rounds += 1;
+        if checked_rounds == ROUNDS {
+            break;
+        }
     }
-    panic!("no cluster where the candidate's place changes a cut-short run");
+    assert!(
+        checked_rounds > 0,
+        "no cluster where the candidate's place changes a cut-short run"
+    );
 }
 
 /// Model check: evicting the only tx that joins two parts of a cluster
 /// leaves two clusters, and the check orders each on its own, as the pool
 /// will. Two bipartite parts, each one the budget often cuts short, hang off
-/// bridge `x`. Over many draws, the check's replaced side must equal the
+/// bridge `x`. Over a few draws, the check's replaced side must equal the
 /// pool's clusters once `x` is gone and the candidate is in, and some draw
 /// must be one where a single run over both parts differs from a run over
 /// each.
 #[test]
 fn replacement_check_orders_split_survivors_apart() {
     use rbitcoin_mempool::linearize::FeeFrac;
-    const ROUNDS: u32 = 20;
+    // Eight draws caught linearizing the parts together in twelve of
+    // twelve processes, at about half a second.
+    const ROUNDS: u32 = 8;
     let mut next = xorshift(0x9e37_79b9_7f4a_7c15);
     let none = BTreeMap::new();
     let (mut checked_rounds, mut joint_differs) = (0u32, 0u32);
