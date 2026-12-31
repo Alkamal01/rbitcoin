@@ -8041,6 +8041,10 @@ impl MempoolHub {
             let n = g
                 .remove_live_txids(txids, Removal::Committed(RemovalReason::Block))
                 .unwrap_or(0);
+            // Core `removeForBlock` does this for every block, one that
+            // confirms nothing included.
+            g.graph
+                .do_work(rbitcoin_mempool::linearize::POST_CHANGE_COST);
             let unsaved = if n > 0 {
                 let absent: Vec<Txid> = txids
                     .iter()

@@ -960,6 +960,7 @@ fn rpc_regtest_mature_chain_ops() {
     chain_ops_ephemeral_anchor(&ctx, &mut cbs);
     chain_ops_legacy_sighash_budget(&ctx, &mut cbs);
     chain_ops_big_cluster_ordering(&ctx, &mut cbs);
+    chain_ops_unfinished_cluster_ordering(&ctx, &mut cbs);
 
     // Two networks cannot be one chain: the same hub behind a mainnet RPC view.
     ctx.network = Network::Mainnet;
@@ -1307,6 +1308,55 @@ fn chain_ops_big_cluster_ordering(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
     let kept = mem["size"].as_u64().unwrap() - size_before;
     assert!(kept > 0 && kept <= 64, "big cluster: trimmed to {kept}: {mem}");
     assert_eq!(mem["optimal"], true, "big cluster: trimmed: {mem}");
+}
+
+/// A chain of 150 txs, each paying a higher feerate than its parent, costs
+/// about 186,000 units just to load. Admitting it gets the post-change work
+/// and finishes. A fee change relinearizes it within the 75,000-unit budget
+/// alone, as Core does, so `optimal` reads false until a block, even one
+/// that confirms nothing, spends the post-change work on it.
+fn chain_ops_unfinished_cluster_ordering(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
+    const N: usize = 150;
+    let size_before = rpc_ok0(ctx, "getmempoolinfo")["size"].as_u64().unwrap();
+    ctx.mempool.set_cluster_limits(Some(200), None);
+    let h = cbs.take();
+    let mut sat = generated_coinbase_value(ctx, h);
+    let mut txs: Vec<Transaction> = Vec::with_capacity(N);
+    for i in 0..N as u64 {
+        let input = if i == 0 {
+            spend_generated_coinbase(ctx, h, 0, ScriptBuf::new()).1.input
+        } else {
+            let mut tin = tx_in_max(txs[i as usize - 1].compute_txid(), 0);
+            tin.script_sig = op_true_script();
+            vec![tin]
+        };
+        let mut tx = tx_v2(input, vec![op_true_out(0)]);
+        sat -= tx.vsize() as u64 * (2 + i);
+        tx.output[0].value = Amount::from_sat(sat);
+        txs.push(tx);
+    }
+    for (i, tx) in txs.iter().enumerate() {
+        let r = dispatch(ctx, "sendrawtransaction", vec![json!(tx_hex(tx))]);
+        assert!(r.is_ok(), "rising chain: tx {i} accepted: {r:?}");
+    }
+    let mem = rpc_ok0(ctx, "getmempoolinfo");
+    assert_eq!(mem["size"].as_u64().unwrap(), size_before + N as u64, "{mem}");
+    assert_eq!(mem["optimal"], true, "rising chain: admitted: {mem}");
+
+    let tip = txs[N - 1].compute_txid().to_string();
+    rpc_ok(ctx, "prioritisetransaction", vec![json!(tip), json!(0), json!(1_000)]);
+    let mem = rpc_ok0(ctx, "getmempoolinfo");
+    assert_eq!(mem["optimal"], false, "rising chain: fee change: {mem}");
+
+    rpc_ok(ctx, "generateblock", vec![json!("raw(51)"), json!([])]);
+    let mem = rpc_ok0(ctx, "getmempoolinfo");
+    assert_eq!(mem["size"].as_u64().unwrap(), size_before + N as u64, "{mem}");
+    assert_eq!(mem["optimal"], true, "rising chain: empty block: {mem}");
+
+    rpc_ok(ctx, "prioritisetransaction", vec![json!(tip), json!(0), json!(-1_000)]);
+    ctx.mempool.set_cluster_limits(Some(64), None);
+    let kept = rpc_ok0(ctx, "getmempoolinfo")["size"].as_u64().unwrap() - size_before;
+    assert!(kept > 0 && kept <= 64, "rising chain: trimmed to {kept}");
 }
 
 fn chain_ops_mempoolinfo_constants(ctx: &RpcContext) {
