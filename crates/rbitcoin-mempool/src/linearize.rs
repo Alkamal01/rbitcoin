@@ -6,7 +6,12 @@
 //!    improves them until optimal, then splits equal-feerate chunks into
 //!    their smallest parts. Work is counted in Core's cost units and capped
 //!    at [`ACCEPTABLE_COST`] per cluster, as Core's mempool does; a cluster
-//!    that runs out keeps the best order found so far.
+//!    that runs out keeps the best order found so far. A run can start from
+//!    an earlier parents-first order of the cluster
+//!    ([`DepGraph::linearize_from`], Core's `old_linearization`) and is then
+//!    never worse than it, so an order the mempool keeps only improves. The
+//!    mempool also gives a cluster that is not yet optimal more budget after
+//!    each change ([`POST_CHANGE_COST`]).
 //! 2. Core `GetLinearization` order: chunks by feerate, and inside a chunk
 //!    each transaction by its own feerate, both subject to topology. Ties go
 //!    to the lower position, which is the txid order the graph builds.
@@ -239,13 +244,44 @@ impl DepGraph {
     /// flag is whether the result is optimal with minimal chunks; it is false
     /// when `max_cost` ran out first, and the order is then the best found.
     pub fn linearize_within(&self, max_cost: u64) -> (Vec<usize>, bool) {
+        let (lin, optimal, _) = self.run(&[], max_cost, Rng::for_graph(self, 0));
+        (lin, optimal)
+    }
+
+    /// Core `Linearize` from an earlier order of this cluster, then
+    /// `PostLinearize`, as Core's txgraph relinearizes a cluster it keeps.
+    /// The result is at least as good as `old` when `old` lists every
+    /// position once and parents first. One that is not parents first is
+    /// fixed up first (Core's `is_topological = false`); one that does not
+    /// list every position once is ignored. Returns the order, whether it is
+    /// optimal with minimal chunks, and the cost spent.
+    /// `salt` joins the seed: the same order, budget and salt give the same
+    /// result, so a caller that runs again on an unchanged order passes a new
+    /// salt, as Core draws a new seed for each run.
+    pub fn linearize_from(
+        &self,
+        old: &[usize],
+        max_cost: u64,
+        salt: u64,
+    ) -> (Vec<usize>, bool, u64) {
+        self.run(old, max_cost, Rng::for_graph(self, salt))
+    }
+
+    fn run(&self, old: &[usize], max_cost: u64, rng: Rng) -> (Vec<usize>, bool, u64) {
         // One transaction has one order, which is optimal; Core keeps such a
         // cluster as a singleton and never linearizes it.
         if self.len() <= 1 {
-            return ((0..self.len()).collect(), true);
+            return ((0..self.len()).collect(), true, 0);
         }
-        let mut forest = Forest::new(self, Rng::for_graph(self));
-        forest.make_topological();
+        let mut forest = Forest::new(self, rng);
+        match self.order_kind(old) {
+            OrderKind::Unusable => forest.make_topological(),
+            OrderKind::Topological => forest.load_linearization(old),
+            OrderKind::Unordered => {
+                forest.load_linearization(old);
+                forest.make_topological();
+            }
+        }
         if forest.cost < max_cost {
             forest.start_optimizing();
             while forest.optimize_step() && forest.cost < max_cost {}
@@ -265,7 +301,33 @@ impl DepGraph {
         }
         let mut lin = forest.linearization();
         self.post_linearize(&mut lin);
-        (lin, optimal)
+        (lin, optimal, forest.cost)
+    }
+
+    /// Whether `old` lists every position once, and if so whether parents
+    /// come first.
+    fn order_kind(&self, old: &[usize]) -> OrderKind {
+        let n = self.len();
+        if old.len() != n {
+            return OrderKind::Unusable;
+        }
+        let mut done = TxSet::empty(n);
+        let mut topological = true;
+        for &i in old {
+            if i >= n || done.contains(i) {
+                return OrderKind::Unusable;
+            }
+            let mut need = self.ancestors[i].clone();
+            need.remove(i);
+            need.subtract(&done);
+            topological &= need.count() == 0;
+            done.insert(i);
+        }
+        if topological {
+            OrderKind::Topological
+        } else {
+            OrderKind::Unordered
+        }
     }
 
     /// Core `PostLinearize`: a backward then a forward merge/swap pass. Each
@@ -315,6 +377,20 @@ impl DepGraph {
 /// work units of the `Forest` cost model.
 pub const ACCEPTABLE_COST: u64 = 75_000;
 
+/// Work the mempool spends after each change on clusters that are not yet
+/// optimal (Core `POST_CHANGE_COST`).
+pub const POST_CHANGE_COST: u64 = 5 * ACCEPTABLE_COST;
+
+/// What an earlier order given to [`DepGraph::linearize_from`] can seed.
+enum OrderKind {
+    /// Not every position exactly once.
+    Unusable,
+    /// Every position once, parents first.
+    Topological,
+    /// Every position once, but some child before a parent.
+    Unordered,
+}
+
 /// Fast non-cryptographic generator (xorshift64*). Core seeds each run at
 /// random so a peer cannot predict which clusters are slow to linearize.
 /// Here the seed is a hash of the cluster under a key drawn once per
@@ -324,13 +400,14 @@ pub const ACCEPTABLE_COST: u64 = 75_000;
 struct Rng(u64);
 
 impl Rng {
-    fn for_graph(graph: &DepGraph) -> Self {
+    fn for_graph(graph: &DepGraph, salt: u64) -> Self {
         use std::hash::{BuildHasher, Hasher};
         static KEY: std::sync::OnceLock<std::collections::hash_map::RandomState> =
             std::sync::OnceLock::new();
         let mut h = KEY
             .get_or_init(std::collections::hash_map::RandomState::new)
             .build_hasher();
+        h.write_u64(salt);
         for (rate, anc) in graph.feerate.iter().zip(&graph.ancestors) {
             h.write_i128(rate.fee);
             h.write_u64(rate.size);
@@ -671,6 +748,17 @@ impl<'a> Forest<'a> {
         } else {
             self.merge_sequence(top, false);
             self.merge_sequence(bottom, true);
+        }
+    }
+
+    /// Core `LoadLinearization`: merge each transaction upward in `old`
+    /// order. A parents-first `old` leaves the state topological.
+    fn load_linearization(&mut self, old: &[usize]) {
+        for &tx in old {
+            let mut chunk = self.chunk_of[tx];
+            while let Some(merged) = self.merge_step(chunk, false) {
+                chunk = merged;
+            }
         }
     }
 

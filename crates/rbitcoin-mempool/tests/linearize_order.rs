@@ -77,9 +77,10 @@ fn a_diagram_improves_only_when_it_is_nowhere_below() {
     assert_eq!(merged, d(&[(100, 20), (5, 10)]));
 }
 
-/// Model check: seeded random clusters against a brute-force optimum, and
-/// runs cut short by their budget before, while improving and while
-/// minimizing. The optimal diagram takes, again and again, the best-feerate set of what is
+/// Model check: seeded random clusters against a brute-force optimum, runs
+/// cut short by their budget before, while improving and while minimizing,
+/// and runs that start from an earlier order. The optimal diagram takes,
+/// again and again, the best-feerate set of what is
 /// left that holds its own ancestors (smaller first on a tie).
 #[test]
 fn linearize_reaches_the_optimal_diagram_on_random_clusters() {
@@ -110,7 +111,8 @@ fn linearize_reaches_the_optimal_diagram_on_random_clusters() {
             |lin: &[usize]| chunk_feerates(&lin.iter().map(|&i| fees[i]).collect::<Vec<_>>());
         // A budget too small to finish still gives every transaction once,
         // parents first, and the same order to each reader of the cluster.
-        // A run that says it is optimal has the optimal diagram.
+        // A run that says it is optimal has the optimal diagram. Starting
+        // from a cut run's order, more work never makes it worse.
         let mut runs = vec![order.clone()];
         for &budget in &CUTS {
             let (lin, optimal) = graph.linearize_within(budget);
@@ -125,8 +127,23 @@ fn linearize_reaches_the_optimal_diagram_on_random_clusters() {
                 "round {round} budget {budget}: {lin:?}"
             );
             minimizing += u32::from(!optimal && at_best);
+            let (again, _, _) = graph.linearize_from(&lin, budget, 0);
+            assert!(
+                !improves_diagram(&rates(&again), &rates(&lin)),
+                "round {round} budget {budget}: {again:?} is worse than {lin:?}"
+            );
             runs.push(lin);
+            runs.push(again);
         }
+        // An earlier order with children first is fixed up, then finished.
+        let backwards: Vec<usize> = runs[1].iter().rev().copied().collect();
+        let (fixed, optimal, _) = graph.linearize_from(&backwards, u64::MAX, 0);
+        assert!(optimal, "round {round}");
+        assert!(
+            !improves_diagram(&rates(&fixed), &best),
+            "round {round}: from {backwards:?} got {fixed:?}"
+        );
+        runs.push(fixed);
         for lin in &runs {
             let mut seen = vec![false; n];
             for &i in lin {

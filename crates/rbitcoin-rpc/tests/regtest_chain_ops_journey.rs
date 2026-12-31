@@ -1199,7 +1199,8 @@ fn chain_ops_estimate_fee_accepted(ctx: &RpcContext) {
 /// An operator raises `-limitclustercount`, and a 151-tx cluster arrives one
 /// tx at a time: a funding tx, then 150 txs that each spend one output of
 /// every parent. Its shape is fixed by a seed. From scratch, the per-cluster
-/// budget almost never finishes it (1 run in 1,000).
+/// budget almost never finishes it (1 run in 1,000), but each arrival
+/// improves the order the cluster keeps, so it ends optimal.
 fn chain_ops_big_cluster_ordering(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
     const N: usize = 150;
     let mem = rpc_ok0(ctx, "getmempoolinfo");
@@ -1276,7 +1277,7 @@ fn chain_ops_big_cluster_ordering(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
     );
     assert_eq!(cluster["txcount"], N + 1, "big cluster: one cluster: {cluster}");
     let mem = rpc_ok0(ctx, "getmempoolinfo");
-    assert_eq!(mem["optimal"], false, "big cluster: not finished: {mem}");
+    assert_eq!(mem["optimal"], true, "big cluster: kept order finished: {mem}");
 
     // Back to the default limit: the pool drops the cluster.
     ctx.mempool.set_cluster_limits(Some(64), None);
