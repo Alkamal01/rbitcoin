@@ -239,10 +239,28 @@ pub struct RemovalBatch {
 /// `len`-tx linearization made by run `run`. A cluster whose members are
 /// exactly one run's `len` txs still has the order that run gave it.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
-struct OrderKey {
+pub struct OrderKey {
     run: u64,
     pos: u32,
     len: u32,
+}
+
+/// The order readers of a copied cluster use, as [`TxGraph`]'s own reads
+/// do: the kept order when `keys` show the members are exactly one run,
+/// else a run within the per-cluster budget that starts from it. `keys[i]`
+/// is [`TxGraph::kept_key`] of position `i` of `graph`, with positions in
+/// txid order and fees carrying the graph's current fee deltas, which the
+/// kept order was made with.
+pub fn linearize_copied(graph: &DepGraph, keys: &[Option<OrderKey>]) -> Vec<usize> {
+    let mut old: Vec<usize> = (0..keys.len()).collect();
+    old.sort_by_key(|&i| keys[i]);
+    let whole = keys.first().copied().flatten().is_some_and(|f| {
+        f.len as usize == keys.len() && keys.iter().all(|k| k.is_some_and(|k| k.run == f.run))
+    });
+    if whole {
+        return old;
+    }
+    graph.linearize_from(&old, ACCEPTABLE_COST, 0).0
 }
 
 /// Live-set graph. Proportional to mempool size, not file size.
@@ -464,6 +482,12 @@ impl TxGraph {
                 return false;
             }
         }
+    }
+
+    /// `txid`'s place in the order its cluster keeps, for
+    /// [`linearize_copied`].
+    pub fn kept_key(&self, txid: &Txid) -> Option<OrderKey> {
+        self.order.get(txid).copied()
     }
 
     pub fn fee_delta(&self, txid: Txid) -> i64 {

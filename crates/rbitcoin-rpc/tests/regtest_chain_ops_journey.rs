@@ -1280,6 +1280,7 @@ fn chain_ops_big_cluster_ordering(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
     assert_eq!(cluster["txcount"], N + 1, "big cluster: one cluster: {cluster}");
     let mem = rpc_ok0(ctx, "getmempoolinfo");
     assert_eq!(mem["optimal"], true, "big cluster: kept order finished: {mem}");
+    entries_in_cluster_chunks(ctx, &cluster, &txs);
 
     // Replace each leaf that rides in a chunk at least 10% below its own feerate,
     // with the least fee bump. Libre's feerate rule refuses these (the chunk
@@ -1308,6 +1309,26 @@ fn chain_ops_big_cluster_ordering(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
     let kept = mem["size"].as_u64().unwrap() - size_before;
     assert!(kept > 0 && kept <= 64, "big cluster: trimmed to {kept}: {mem}");
     assert_eq!(mem["optimal"], true, "big cluster: trimmed: {mem}");
+}
+
+/// Each entry reports the chunk the cluster's kept order puts it in.
+fn entries_in_cluster_chunks(ctx: &RpcContext, cluster: &Value, txs: &[Transaction]) {
+    let mut chunk_of = std::collections::HashMap::new();
+    for c in cluster["chunks"].as_array().unwrap() {
+        for t in c["txs"].as_array().unwrap() {
+            chunk_of.insert(t.as_str().unwrap().to_string(), c);
+        }
+    }
+    for tx in txs {
+        let id = tx.compute_txid().to_string();
+        let e = rpc_ok(ctx, "getmempoolentry", vec![json!(id)]);
+        let c = chunk_of[&id];
+        assert_eq!(
+            (&e["fees"]["chunk"], &e["chunkweight"]),
+            (&c["chunkfee"], &c["chunkweight"]),
+            "big cluster: entry {id} chunk"
+        );
+    }
 }
 
 /// A chain of 150 txs, each paying a higher feerate than its parent, costs
@@ -1347,6 +1368,8 @@ fn chain_ops_unfinished_cluster_ordering(ctx: &RpcContext, cbs: &mut TrueCoinbas
     rpc_ok(ctx, "prioritisetransaction", vec![json!(tip), json!(0), json!(1_000)]);
     let mem = rpc_ok0(ctx, "getmempoolinfo");
     assert_eq!(mem["optimal"], false, "rising chain: fee change: {mem}");
+    let cluster = rpc_ok(ctx, "getmempoolcluster", vec![json!(tip)]);
+    entries_in_cluster_chunks(ctx, &cluster, &txs);
 
     rpc_ok(ctx, "generateblock", vec![json!("raw(51)"), json!([])]);
     let mem = rpc_ok0(ctx, "getmempoolinfo");
