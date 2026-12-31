@@ -1034,12 +1034,17 @@ impl TxGraph {
             }
             let cluster = self.connected_except(&BTreeSet::from([*id]), gone);
             old.extend(self.chunks_with(&cluster, None, delta));
-            let left: BTreeSet<Txid> = cluster
-                .iter()
-                .filter(|t| !evicted.contains(*t) && !joined.contains(*t))
-                .copied()
-                .collect();
-            new.extend(self.chunks_with(&left, None, delta));
+            // An evicted tx may have been the only link between parts of
+            // the cluster. The pool then holds each part as its own cluster.
+            let mut placed = joined.clone();
+            for t in &cluster {
+                if evicted.contains(t) || placed.contains(t) {
+                    continue;
+                }
+                let part = self.connected_except(&BTreeSet::from([*t]), &without);
+                new.extend(self.chunks_with(&part, None, delta));
+                placed.extend(part);
+            }
             seen.extend(cluster);
         }
         for side in [&mut old, &mut new] {
