@@ -129,7 +129,7 @@ fn linearize_reaches_the_optimal_diagram_on_random_clusters() {
             minimizing += u32::from(!optimal && at_best);
             let (again, _, _) = graph.linearize_from(&lin, budget, 0);
             assert!(
-                !improves_diagram(&rates(&again), &rates(&lin)),
+                nowhere_below(&rates(&again), &rates(&lin)),
                 "round {round} budget {budget}: {again:?} is worse than {lin:?}"
             );
             runs.push(lin);
@@ -199,6 +199,36 @@ fn linearize_reaches_the_optimal_diagram_on_random_clusters() {
         }
     }
     assert!(improving > 0, "no run stopped while improving");
+}
+
+/// Whether diagram `new` is at or above `old` at every size (Core
+/// `CompareChunks(new, old) >= 0`): equal passes, crossing does not.
+fn nowhere_below(new: &[FeeFrac], old: &[FeeFrac]) -> bool {
+    let corners = |d: &[FeeFrac]| {
+        let mut at = vec![(0u64, 0i128)];
+        for c in d {
+            let (s, f) = at[at.len() - 1];
+            at.push((s + c.size, f + c.fee));
+        }
+        at
+    };
+    let (a, b) = (corners(new), corners(old));
+    // The fee of a diagram at size `x`, as (numerator, denominator).
+    let fee_at = |d: &[(u64, i128)], x: u64| match d.windows(2).find(|w| x < w[1].0) {
+        Some(w) => {
+            let span = i128::from(w[1].0 - w[0].0);
+            (
+                w[0].1 * span + i128::from(x - w[0].0) * (w[1].1 - w[0].1),
+                span,
+            )
+        }
+        None => (d[d.len() - 1].1, 1),
+    };
+    a.iter().chain(&b).all(|&(x, _)| {
+        let (n1, d1) = fee_at(&a, x);
+        let (n2, d2) = fee_at(&b, x);
+        n1 * d2 >= n2 * d1
+    })
 }
 
 fn optimal_diagram(fees: &[FeeFrac], graph: &DepGraph) -> Vec<FeeFrac> {

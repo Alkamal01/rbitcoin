@@ -1205,6 +1205,7 @@ fn chain_ops_big_cluster_ordering(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
     const N: usize = 150;
     let mem = rpc_ok0(ctx, "getmempoolinfo");
     assert_eq!(mem["optimal"], true, "big cluster: small clusters finish: {mem}");
+    let size_before = mem["size"].as_u64().unwrap();
     ctx.mempool.set_cluster_limits(Some(200), None);
 
     let mut seed = 14u64;
@@ -1300,10 +1301,12 @@ fn chain_ops_big_cluster_ordering(ctx: &RpcContext, cbs: &mut TrueCoinbases) {
     }
     assert!(replaced >= 5, "big cluster: {replaced} leaves replaced");
 
-    // Back to the default limit: the pool drops the cluster.
+    // Back to the default limit: the pool trims the cluster to fit it.
     ctx.mempool.set_cluster_limits(Some(64), None);
     let mem = rpc_ok0(ctx, "getmempoolinfo");
-    assert_eq!(mem["optimal"], true, "big cluster: dropped: {mem}");
+    let kept = mem["size"].as_u64().unwrap() - size_before;
+    assert!(kept > 0 && kept <= 64, "big cluster: trimmed to {kept}: {mem}");
+    assert_eq!(mem["optimal"], true, "big cluster: trimmed: {mem}");
 }
 
 fn chain_ops_mempoolinfo_constants(ctx: &RpcContext) {
