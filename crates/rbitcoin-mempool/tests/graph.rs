@@ -1253,51 +1253,68 @@ fn replacement_check_orders_the_graph_the_pool_will_hold() {
 
 /// Model check: evicting the only tx that joins two parts of a cluster
 /// leaves two clusters, and the check orders each on its own, as the pool
-/// will. A bipartite cluster and a single tx `y` hang off bridge `x`. The
-/// search finds a cluster where one run over both parts differs from a run
-/// over each; the check's replaced side must then equal the pool's clusters
-/// once `x` is gone and the candidate is in.
+/// will. Two bipartite parts, each one the budget often cuts short, hang off
+/// bridge `x`. Over many draws, the check's replaced side must equal the
+/// pool's clusters once `x` is gone and the candidate is in, and some draw
+/// must be one where a single run over both parts differs from a run over
+/// each.
 #[test]
 fn replacement_check_orders_split_survivors_apart() {
     use rbitcoin_mempool::linearize::FeeFrac;
+    const ROUNDS: u32 = 20;
     let mut next = xorshift(0x9e37_79b9_7f4a_7c15);
+    let none = BTreeMap::new();
+    let (mut checked_rounds, mut joint_differs) = (0u32, 0u32);
     for round in 0..300u32 {
-        let Some(b) = bipartite(round, 40, 21, &mut next) else {
+        let (Some(a), Some(b)) = (
+            bipartite(2 * round, 40, 21, &mut next),
+            bipartite(2 * round + 1, 40, 21, &mut next),
+        ) else {
             continue;
         };
-        let mut tag = [0u8; 32];
-        tag[..4].copy_from_slice(&round.to_le_bytes());
-        tag[4] = 0xff;
-        let y = spend_op(tag, 0, 1000);
-        tag[4] = 0xfe;
-        let own_tx = spend_op(tag, 0, 1000);
+        let both = Bipartite {
+            txs: [a.txs.clone(), b.txs.clone()].concat(),
+            rate: a
+                .rate
+                .iter()
+                .chain(&b.rate)
+                .map(|(k, v)| (*k, *v))
+                .collect(),
+            parents_of: a
+                .parents_of
+                .iter()
+                .chain(&b.parents_of)
+                .map(|(k, v)| (*k, v.clone()))
+                .collect(),
+        };
+        let ids: Vec<Txid> = both.rate.keys().copied().collect();
+        let mut apart = run_rates(&a.rate.keys().copied().collect::<Vec<_>>(), &both, &none).0;
+        apart.extend(run_rates(&b.rate.keys().copied().collect::<Vec<_>>(), &both, &none).0);
+        apart.sort_by(|a, b| b.rank(a));
+        joint_differs += u32::from(run_rates(&ids, &both, &none).0 != apart);
+
         let x = spend_all(
-            &[(b.txs[0].compute_txid(), 21), (y.compute_txid(), 0)],
+            &[(a.txs[0].compute_txid(), 21), (b.txs[0].compute_txid(), 21)],
             1,
             0xbb,
         );
-        let y_rate = FeeFrac::new(1 + next(3000) as i64, 100 + next(100));
-        let extra = BTreeMap::from([(y.compute_txid(), (y_rate, Vec::new()))]);
-        let part: Vec<Txid> = b.rate.keys().copied().collect();
-        let mut both = part.clone();
-        both.push(y.compute_txid());
-        both.sort();
-        let (joint, optimal) = run_rates(&both, &b, &extra);
-        let mut apart = run_rates(&part, &b, &extra).0;
-        apart.push(y_rate);
-        apart.sort_by(|a, b| b.rank(a));
-        if optimal || joint == apart {
-            continue;
-        }
-
-        let mut g = TxGraph::new();
-        for tx in &b.txs {
-            insert_rated(&mut g, tx, b.rate[&tx.compute_txid()]);
-        }
-        insert_rated(&mut g, &y, y_rate);
-        insert_rated(&mut g, &x, FeeFrac::new(500, 150));
+        let mut tag = [0u8; 32];
+        tag[..4].copy_from_slice(&round.to_le_bytes());
+        tag[4] = 0xfe;
+        let own_tx = spend_op(tag, 0, 1000);
         let own = own_tx.compute_txid();
         let own_rate = FeeFrac::new(2000, 150);
+        // Over the count limit nothing is linearized while the txs go in.
+        // Raising it and re-ranking gives each cluster one budgeted run, so
+        // the parts keep an order the budget may have cut short.
+        let mut g = TxGraph::new();
+        g.set_cluster_limits(Some(1), None);
+        for tx in &both.txs {
+            insert_rated(&mut g, tx, both.rate[&tx.compute_txid()]);
+        }
+        insert_rated(&mut g, &x, FeeFrac::new(500, 150));
+        g.set_cluster_limits(Some(200), None);
+        g.set_bytes_per_sigop(g.bytes_per_sigop() + 1);
         let (_, checked) = rbitcoin_mempool::testutil::replacement_diagrams(
             &g,
             (own, own_rate),
@@ -1306,9 +1323,15 @@ fn replacement_check_orders_split_survivors_apart() {
         );
         g.remove(&x.compute_txid(), &x);
         insert_rated(&mut g, &own_tx, own_rate);
-        let roots = [b.txs[0].compute_txid(), y.compute_txid(), own];
+        let roots = [a.txs[0].compute_txid(), b.txs[0].compute_txid(), own];
         assert_eq!(checked, pool_rates(&g, &roots), "round {round}");
-        return;
+        checked_rounds += 1;
+        if checked_rounds == ROUNDS {
+            break;
+        }
     }
-    panic!("no cluster where one run over both parts differs from a run over each");
+    assert!(
+        joint_differs > 0,
+        "no draw where one run over both parts differs"
+    );
 }
