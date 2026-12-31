@@ -413,22 +413,30 @@ impl TxGraph {
             }
             return;
         }
-        self.relinearize(members, total_weight, ACCEPTABLE_COST);
+        self.relinearize(members, total_weight, ACCEPTABLE_COST, false);
     }
 
     /// Improve the kept order of `members`, one whole cluster, with up to
     /// `max_cost` work on `base + delta`, keep the result, and index it.
-    /// Returns whether it is optimal and the cost spent.
+    /// Returns whether it is optimal and the cost spent. A run after a change
+    /// uses the replacement check's seed, so the pool orders a replaced
+    /// cluster as the check did, unless the replacement also evicted from
+    /// it: the survivors are then relinearized first, and the check made no
+    /// such run. A `rework` pass on an unchanged cluster
+    /// salts the seed with its run number, so work that did not finish is
+    /// not repeated as it was.
     fn relinearize(
         &mut self,
         members: BTreeSet<Txid>,
         total_weight: u64,
         max_cost: u64,
+        rework: bool,
     ) -> (bool, u64) {
         let run = self.next_run;
         self.next_run += 1;
         let delta = |t| self.fee_delta(t);
-        let (linearization, optimal, cost) = self.linearize_kept(&members, &delta, max_cost, run);
+        let salt = if rework { run } else { 0 };
+        let (linearization, optimal, cost) = self.linearize_kept(&members, &delta, max_cost, salt);
         let chunks = self.chunkify_delta(&linearization, &delta);
         let len = linearization.len() as u32;
         for (pos, t) in linearization.iter().enumerate() {
@@ -475,7 +483,7 @@ impl TxGraph {
                 self.non_optimal.remove(&rep);
                 continue;
             }
-            let (optimal, cost) = self.relinearize(members, total_weight, max_cost - done);
+            let (optimal, cost) = self.relinearize(members, total_weight, max_cost - done, true);
             done = done.saturating_add(cost);
             // Not finished: the budget ran out inside this cluster.
             if !optimal {
@@ -1492,8 +1500,8 @@ impl TxGraph {
 
     /// Linearize `members` on `base + delta` with up to `max_cost` work,
     /// starting from the order their keys give. Returns the order, whether it
-    /// is optimal, and the cost spent. A kept run passes its run number as the
-    /// seed salt, so work that did not finish is not repeated as it was.
+    /// is optimal, and the cost spent. `salt` varies the seed: 0 except for a
+    /// `do_work` pass.
     fn linearize_kept(
         &self,
         members: &BTreeSet<Txid>,
