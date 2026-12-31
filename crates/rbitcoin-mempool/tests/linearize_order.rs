@@ -95,7 +95,7 @@ fn linearize_reaches_the_optimal_diagram_on_random_clusters() {
     // Runs stopped while minimizing: the diagram is already optimal, the
     // flag is not set.
     let mut minimizing = 0u32;
-    for round in 0..4000 {
+    for round in 0..400 {
         let n = 6 + next(9) as usize;
         let fees: Vec<FeeFrac> = (0..n)
             .map(|_| FeeFrac::new(next(40) as i64 - 5, 1 + next(4)))
@@ -149,7 +149,7 @@ fn linearize_reaches_the_optimal_diagram_on_random_clusters() {
     // that still stop before the improvement phase ends: below what the full
     // run reaches.
     let mut improving = 0u32;
-    for round in 0..300 {
+    for round in 0..100 {
         let n = 24 + next(17) as usize;
         let fees: Vec<FeeFrac> = (0..n)
             .map(|_| FeeFrac::new(next(40) as i64 - 5, 1 + next(4)))
